@@ -352,7 +352,8 @@ describe("aforo-metering handler", function()
         end
         local function claims(extra)
             local c = { customer_id = "cust_1", tenant_id = "t1", key_id = "key_1",
-                        iss = "https://auth.aforo.ai", exp = NOW + 600 }
+                        iss = "https://auth.aforo.ai", aud = "https://api.aforo.ai",
+                        exp = NOW + 600 }
             for k, v in pairs(extra or {}) do c[k] = v end
             return c
         end
@@ -465,7 +466,7 @@ describe("aforo-metering handler", function()
 
         local function conf(extra)
             local c = { jwt_validation_enabled = true, jwt_issuer = "https://auth.aforo.ai",
-                        jwt_public_key = pub_pem }
+                        jwt_audience = { "https://api.aforo.ai" }, jwt_public_key = pub_pem }
             for k, v in pairs(extra or {}) do c[k] = v end
             return c
         end

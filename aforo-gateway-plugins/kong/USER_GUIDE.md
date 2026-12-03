@@ -1,6 +1,6 @@
 # kong-plugin-aforo-metering — User Guide
 
-**Version:** 2.8.3 · **Updated:** 2026-11-25 · **Audience:** engineers running Kong Gateway (OSS, Enterprise or Kong Konnect data planes) who want API usage metered into Aforo.
+**Version:** 2.8.5 · **Updated:** 2026-12-03 · **Audience:** engineers running Kong Gateway (OSS, Enterprise or Kong Konnect data planes) who want API usage metered into Aforo.
 
 ## What you'll build
 
@@ -21,10 +21,10 @@ Not yet on LuaRocks, so build it from the rockspec in this folder:
 git clone https://github.com/aforoai/SDKs.git
 cd SDKs/aforo-gateway-plugins/kong
 luarocks install lua-resty-http
-luarocks make kong-plugin-aforo-metering-2.8.3-1.rockspec
+luarocks make kong-plugin-aforo-metering-2.8.5-1.rockspec
 ```
 
-`luarocks make` reads `kong-plugin-aforo-metering-2.8.3-1.rockspec` and installs the `handler`, `schema`, `rate-limit-enforce`, `margin-guard`, `preflight-quota`, `redis-util`, `event-buffer` and `event-util` modules under `kong.plugins.aforo-metering.*`.
+`luarocks make` reads `kong-plugin-aforo-metering-2.8.5-1.rockspec` and installs the `handler`, `schema`, `rate-limit-enforce`, `margin-guard`, `preflight-quota`, `redis-util`, `event-buffer` and `event-util` modules under `kong.plugins.aforo-metering.*`.
 
 Two things that will bite you if you skip them:
 
@@ -355,13 +355,16 @@ Use this when no Kong auth plugin is on the route and callers present an Aforo-i
 config:
   jwt_validation_enabled: true
   jwt_issuer: https://auth.aforo.ai
+  jwt_audience: [https://api.aforo.ai]
   jwt_public_key: |
     -----BEGIN PUBLIC KEY-----
     ...
     -----END PUBLIC KEY-----
 ```
 
-In the access phase the plugin checks, in order: the token is RS256, the signature verifies against the key from `jwt_jwks_uri` (chosen by the token's `kid`) or `jwt_public_key`, `exp` (required) and `nbf`, `iss`, the token's `tenant_id` equals `config.tenant_id`, then revocation. A failure answers 401 (`TENANT_MISMATCH` for a token issued for another tenant). `X-Tenant-Id` sent upstream is always `config.tenant_id`. `customerId` is the token's `customer_id` claim (else `sub`); if the token names neither, the Kong consumer is used.
+In the access phase the plugin checks, in order: the token is RS256, the signature verifies against the key from `jwt_jwks_uri` (chosen by the token's `kid`) or `jwt_public_key`, `exp` (required) and `nbf`, `iss`, `aud` names one of `jwt_audience`, the token's `tenant_id` equals `config.tenant_id`, then revocation. A failure answers 401 (`INVALID_AUDIENCE` for a token minted for another audience, `TENANT_MISMATCH` for one issued for another tenant). `X-Tenant-Id` sent upstream is always `config.tenant_id`. `customerId` is the token's `customer_id` claim (else `sub`); if the token names neither, the Kong consumer is used.
+
+> ⚠ `jwt_audience` is required since 2.8.4. `https://api.aforo.ai` is what Aforo's issuer writes into every access token; if your organization-service sets `AFORO_OAUTH_TOKEN_AUDIENCE`, use that value instead. To see it, decode a token from `POST https://org.aforo.ai/oauth/token` and read `aud`. The tenant check stops a token being used on another tenant's gateway; the audience check stops a token minted for another service of the same tenant. Without `jwt_audience` every JWT is answered 500 `AUDIENCE_NOT_CONFIGURED`, unless you set `jwt_audience_check_disabled: true` on purpose.
 
 > `jwt_jwks_uri` works: set it to organization-service's `https://<org host>/.well-known/jwks.json` instead of (or as well as) `jwt_public_key`, and organization-service can rotate its signing key without a Kong config change. The set is cached per worker for `jwt_jwks_cache_ttl` seconds (default 600). A token with an unknown `kid`, or one whose cached key no longer verifies (organization-service makes a new key pair on every start and keeps the `kid`), refreshes it at most every 30 s. While the JWKS cannot be fetched the last good set is used for up to 24 h. With both set, the JWKS key is used first and `jwt_public_key` verifies tokens the JWKS has no key for.
 
@@ -426,6 +429,8 @@ curl -X PATCH http://localhost:8001/services/my-service/plugins/<plugin-id> \
 
 That is all; the MCP server needs no Aforo code. (`mcp_enabled=true` turns the same parsing on for a route of another product type.) The log phase parses POST bodies (up to 1 MB). Each JSON-RPC `2.0` message with `method: "tools/call"` becomes one `MCP_SERVER` event carrying `toolName`, `agentId`, `sessionId`, `executionStatus` and `executionDurationMs`, with quantity 1. A JSON-RPC batch (an array) gives one event per `tools/call` in it.
 
+- **Malformed bodies (2.8.5).** A POST that is not JSON-RPC 2.0 gets 400 with a JSON-RPC error (`-32700` not JSON, `-32600` not a JSON-RPC 2.0 message) and never reaches the server; a body over 1 MB bills as one `tools/call` (`unknown`). See the README, *When usage is recorded*.
+- **Status (2.8.5).** A tool that fails answers HTTP 200 with a JSON-RPC `error` or a `result` with `isError: true`. Kong reads the answer (JSON or SSE, up to 1 MB, passed through unchanged) and meters that call `ERROR` (`TIMEOUT` for error code `-32001`); other answers are `SUCCESS`. Any non-2xx keeps its HTTP status. To not bill failed tool calls, price the metric `OUTCOME_BASED` with `ERROR` weighted 0, or give it a filter that counts only `SUCCESS`; a `PER_UNIT` rate card bills every status. A compressed answer cannot be read: turn upstream compression off for the MCP route, or the call keeps its HTTP status.
 - **Agent.** The upstream's `X-Aforo-Agent-Id` response header, else the customer (the Kong consumer or JWT claim): the caller of an MCP server is the agent. `params._meta.agent_id` and the `X-Agent-Id` request header are never read, and neither is `config.agent_id`, which would put every customer under one agent.
 - **Session.** The upstream's `X-Aforo-Session-Id` response header, else the `Mcp-Session-Id` the upstream answered with, else none. The client's own `Mcp-Session-Id` request header is not used: Aforo bills MCP session time per session, and a client could rotate it.
 - **Metric.** The upstream's `X-Aforo-Metric` response header, else a matching central mapping or `metric_mappings` rule, else `default_metric` on an `MCP_SERVER` product (unless it is still `api_calls`), else `mcp_server.tool_invocations`.
@@ -458,6 +463,9 @@ See the full option table in [README.md](README.md#configuration). The three you
 |---------|-------|-----|
 | `Shared dict 'aforo_buffer' not available` in logs, no events sent | The `aforo_buffer` shared dict was never declared | Add `nginx_http_lua_shared_dict = aforo_buffer 10m; lua_shared_dict aforo_cache 5m` to `kong.conf` and `kong reload`. |
 | `Shared dict 'aforo_cache' is not declared` once per worker | Upgraded to 2.8.0 without the second dict | Caches share `aforo_buffer` with events until you add `lua_shared_dict aforo_cache 5m` (see Step 2). Nothing else changes. |
+| JWTs answered 500 `AUDIENCE_NOT_CONFIGURED` after upgrading to 2.8.4 | `jwt_validation_enabled` without `jwt_audience` | Set `jwt_audience` to the audience your issuer writes (`[https://api.aforo.ai]` for Aforo). Set it before the upgrade: 2.8.3 already accepts the field. `jwt_audience_check_disabled = true` skips the check. |
+| 401 `INVALID_AUDIENCE` | The token's `aud` names none of `jwt_audience`, or the token has no `aud` | Decode the token and compare `aud` with `jwt_audience` (exact match, no trailing slash). Tokens with no `aud` were minted before organization-service wrote it; they expire within 15 minutes. `jwt_audience_allow_missing = true` lets them through meanwhile. |
+| Kong refuses the config: `jwt_validation_enabled requires jwt_audience` | 2.8.4 schema, no audience on a plugin with JWT validation on | Add `jwt_audience`, or `jwt_audience_check_disabled: true`. In DB-less mode fix `kong.yml` before reloading: Kong will not start on a file it refuses. |
 | JWTs answered 500 `ISSUER_NOT_CONFIGURED` | `jwt_validation_enabled` without `jwt_issuer` (2.8.0) | Set `jwt_issuer` to your token issuer (`https://auth.aforo.ai`), or set `jwt_issuer_check_disabled = true` to accept any issuer. |
 | 503 `REVOCATION_CHECK_UNAVAILABLE` after upgrading to 2.8.0 | The revocation lookup now times out after `jwt_redis_timeout_ms` (250 ms for the connect, TLS handshake included, and for the one round trip; was 500 ms per `GET`) | Put Kong near the blocklist Redis, or raise `jwt_redis_timeout_ms`. |
 | 503 `REVOCATION_CHECK_UNAVAILABLE`, log shows `MOVED` | `jwt_redis_host` is one node of a classic Redis Cluster; keys on other shards answer `MOVED` and the plugin does not follow redirects | Point `jwt_redis_host` at ElastiCache Serverless or a cluster proxy that routes per key. |

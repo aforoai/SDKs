@@ -4,6 +4,18 @@ This monorepo ships five gateway metering plugins (Kong, Apigee, AWS Lambda, Azu
 
 ## Unreleased
 
+### Kong 2.8.5: MCP tool failures are metered ERROR; malformed and oversized MCP requests no longer go unbilled
+
+- A malformed MCP request body (not JSON-RPC 2.0) gets 400 with a JSON-RPC error instead of reaching the API unbilled, and a body over 1 MB bills as one `tools/call`, as MuleSoft 3.3.0 does.
+- The plugin reads the upstream's JSON-RPC answer (JSON or SSE, up to 1 MB, passed through unchanged) and meters a `tools/call` answered with `isError: true` or a JSON-RPC `error` as `ERROR` (`TIMEOUT` for `-32001`), as Aforo's MCP SDKs do. It used to be `SUCCESS` because only the HTTP status was read. No schema change. Details: `kong/CHANGELOG.md` 2.8.5.
+
+### Kong 2.8.4: the token audience is required (G326)
+
+**Breaking for gateways that validate Aforo JWTs. Set the audience before upgrading.** Aforo's issuer writes `aud` into every OAuth access token (organization-service #171, default `https://api.aforo.ai`, env `AFORO_OAUTH_TOKEN_AUDIENCE`), so the gateways can now refuse a token minted for another service of the same tenant.
+
+- **Kong 2.8.4:** with `jwt_validation_enabled`, `jwt_audience` is required. Unset: JWTs get 500 `AUDIENCE_NOT_CONFIGURED`, and the schema refuses a new config (DB-less Kong will not load the file). New `jwt_audience_check_disabled` (opt-out) and `jwt_audience_allow_missing` (rollout switch), both off by default. Set `jwt_audience: [https://api.aforo.ai]` while still on 2.8.3, then upgrade. Details: `kong/CHANGELOG.md` 2.8.4.
+- AWS Lambda 2.8.0 (the same change for the Lambda authorizers) is not in this sync.
+
 ### MuleSoft 3.3.0: each agent bills as itself; malformed MCP requests are refused
 
 - AI_AGENT and MCP_SERVER events take `agentId` from the agent credential the caller used (introspection's new `agentId`, pricing-service), after the upstream's `X-Aforo-Agent-Id` and before `agent-id` / the product id / the customer. A customer's agents are no longer billed under one id.

@@ -171,8 +171,8 @@ There is no Mule 4 runtime that runs a custom policy offline: policies need the 
 
 - A quota WARN is not marked with `X-RateLimit-Warning` on the response (the response attributes are not rebuilt).
 - The MCP request body is read for `tools/call` detection only when the request declares its length (`Content-Length`, no `Transfer-Encoding`) and it is at most 1 MiB. A POST that is chunked, or over 1 MiB, may be a `tools/call`, so it is billed as **one** `tools/call` with `toolName: unknown` and the tool-call metric, quota check included, and a WARN `MCP request body not read (...)` is logged, at most once a minute per reason (DEBUG in between). This is fail-safe: without it a client avoids billing by sending `Transfer-Encoding: chunked`. The cost is that a chunked `initialize` or `tools/list` bills as a tool call too and can get a 429, and a chunked batch bills as one. Clients that send `Content-Length` are unaffected. An error in the detection itself is logged at WARN and billed the same way; it never refuses the call. Mule gives DataWeave no way to read only the first 1 MiB of a repeatable stream without buffering all of it, so an undeclared length is not read at all.
-- A malformed MCP request body (not JSON-RPC 2.0) is refused here with 400; Kong and Apigee pass it to the API unbilled.
-- A JSON-RPC error inside a 2xx MCP answer is not detected: the response body is streamed to the client and not read. MCP events are classified by HTTP status only.
+- A malformed MCP request body (not JSON-RPC 2.0) is refused here with 400, as in Kong 2.8.5; Apigee passes it to the API unbilled.
+- A JSON-RPC error inside a 2xx MCP answer is not detected: the response body is streamed to the client and not read. MCP events are classified by HTTP status only. (Kong 2.8.5 reads the answer and meters such a call `ERROR`.)
 - Quantity comes from `X-Aforo-Quantity` or is 1; there is no `response_size` option.
 - No CORS bypass: apply MuleSoft's CORS policy before this one if browsers call the API.
 
