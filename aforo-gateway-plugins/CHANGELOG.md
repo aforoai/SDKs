@@ -4,6 +4,11 @@ This monorepo ships five gateway metering plugins (Kong, Apigee, AWS Lambda, Azu
 
 ## Unreleased
 
+### MuleSoft 3.3.0: each agent bills as itself; malformed MCP requests are refused
+
+- AI_AGENT and MCP_SERVER events take `agentId` from the agent credential the caller used (introspection's new `agentId`, pricing-service), after the upstream's `X-Aforo-Agent-Id` and before `agent-id` / the product id / the customer. A customer's agents are no longer billed under one id.
+- MCP_SERVER: a request body that is not well-formed JSON-RPC 2.0 (not JSON, no `"jsonrpc": "2.0"`, a repeated `method`, …) is refused with 400 and a JSON-RPC error before the API is called. It used to reach the API unbilled. Kong and Apigee are unchanged. Not run on a live Anypoint org. Details: `mulesoft/CHANGELOG.md` 3.3.0.
+
 ### AWS one-click metering hardening: AWS Lambda 2.7.1, CloudFormation 3.2.2 (G336, G338, G339)
 
 - `aws-lambda/template.yaml`: CloudWatch alarm `AforoMeteringFailureAlarm` on the OnFailure queue (`ApproximateNumberOfMessagesVisible > 0`), optional SNS topic `FailureAlarmTopicArn`. Function code unchanged.

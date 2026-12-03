@@ -81,7 +81,18 @@
         "entry.customerId": "cust-1"
       },
       "vars": {
-        "aforoIdentityCached": "{\"v\": 1, \"active\": true, \"customerId\": \"cust-1\", \"productIds\": [\"prod-7\"], \"keyId\": \"key-1\", \"subscriptionId\": \"sub-1\", \"productType\": \"API\", \"expiresAtMs\": null, \"storedAtMs\": 1792653943000}"
+        "aforoIdentityCached": "{\"v\": 2, \"active\": true, \"customerId\": \"cust-1\", \"productIds\": [\"prod-7\"], \"keyId\": \"key-1\", \"subscriptionId\": \"sub-1\", \"productType\": \"API\", \"expiresAtMs\": null, \"storedAtMs\": 1792653943000}"
+      }
+    },
+    {
+      "name": "an entry's agentId is read back with it",
+      "expect": {
+        "fresh": true,
+        "introspect": false,
+        "entry.agentId": "6b0d8f5e-2c1a-4e3b-9f7d-1a2b3c4d5e6f"
+      },
+      "vars": {
+        "aforoIdentityCached": "{\"v\": 2, \"active\": true, \"customerId\": \"cust-1\", \"agentId\": \"6b0d8f5e-2c1a-4e3b-9f7d-1a2b3c4d5e6f\", \"productIds\": [\"prod-7\"], \"keyId\": \"key-1\", \"subscriptionId\": \"sub-1\", \"productType\": \"AI_AGENT\", \"expiresAtMs\": null, \"storedAtMs\": 1792653943000}"
       }
     },
     {
@@ -92,7 +103,7 @@
         "introspect": true
       },
       "vars": {
-        "aforoIdentityCached": "{\"v\": 1, \"active\": true, \"customerId\": \"cust-1\", \"productIds\": [\"prod-7\"], \"keyId\": \"key-1\", \"subscriptionId\": \"sub-1\", \"productType\": \"API\", \"expiresAtMs\": null, \"storedAtMs\": 1792653912000}"
+        "aforoIdentityCached": "{\"v\": 2, \"active\": true, \"customerId\": \"cust-1\", \"productIds\": [\"prod-7\"], \"keyId\": \"key-1\", \"subscriptionId\": \"sub-1\", \"productType\": \"API\", \"expiresAtMs\": null, \"storedAtMs\": 1792653912000}"
       }
     },
     {
@@ -103,7 +114,7 @@
         "introspect": true
       },
       "vars": {
-        "aforoIdentityCached": "{\"v\": 1, \"active\": true, \"customerId\": \"cust-1\", \"productIds\": [\"prod-7\"], \"keyId\": \"key-1\", \"subscriptionId\": \"sub-1\", \"productType\": \"API\", \"expiresAtMs\": 1792653972999, \"storedAtMs\": 1792653943000}"
+        "aforoIdentityCached": "{\"v\": 2, \"active\": true, \"customerId\": \"cust-1\", \"productIds\": [\"prod-7\"], \"keyId\": \"key-1\", \"subscriptionId\": \"sub-1\", \"productType\": \"API\", \"expiresAtMs\": 1792653972999, \"storedAtMs\": 1792653943000}"
       }
     },
     {
@@ -114,7 +125,7 @@
         "introspect": true
       },
       "vars": {
-        "aforoIdentityCached": "{\"v\": 1, \"active\": true, \"customerId\": \"cust-1\", \"productIds\": [\"prod-7\"], \"keyId\": \"key-1\", \"subscriptionId\": \"sub-1\", \"productType\": \"API\", \"expiresAtMs\": null, \"storedAtMs\": 1792653072000}"
+        "aforoIdentityCached": "{\"v\": 2, \"active\": true, \"customerId\": \"cust-1\", \"productIds\": [\"prod-7\"], \"keyId\": \"key-1\", \"subscriptionId\": \"sub-1\", \"productType\": \"API\", \"expiresAtMs\": null, \"storedAtMs\": 1792653072000}"
       }
     },
     {
@@ -125,7 +136,7 @@
         "introspect": false
       },
       "vars": {
-        "aforoIdentityCached": "{\"v\": 1, \"active\": false, \"storedAtMs\": 1792653968000}"
+        "aforoIdentityCached": "{\"v\": 2, \"active\": false, \"storedAtMs\": 1792653968000}"
       }
     },
     {
@@ -136,7 +147,7 @@
         "introspect": true
       },
       "vars": {
-        "aforoIdentityCached": "{\"v\": 1, \"active\": false, \"storedAtMs\": 1792653962000}"
+        "aforoIdentityCached": "{\"v\": 2, \"active\": false, \"storedAtMs\": 1792653962000}"
       }
     },
     {
@@ -147,7 +158,7 @@
         "introspect": true
       },
       "vars": {
-        "aforoIdentityCached": "{\"v\": 1, \"active\": true, \"customerId\": \"cust-1\", \"productIds\": [\"prod-7\"], \"keyId\": \"key-1\", \"subscriptionId\": \"sub-1\", \"productType\": \"API\", \"expiresAtMs\": null, \"storedAtMs\": 1792653972999}",
+        "aforoIdentityCached": "{\"v\": 2, \"active\": true, \"customerId\": \"cust-1\", \"productIds\": [\"prod-7\"], \"keyId\": \"key-1\", \"subscriptionId\": \"sub-1\", \"productType\": \"API\", \"expiresAtMs\": null, \"storedAtMs\": 1792653972999}",
         "aforoCfg": {
           "identityTtlS": 0
         }
@@ -160,7 +171,7 @@
         "introspect": true
       },
       "vars": {
-        "aforoIdentityCached": "{\"v\": 1, \"active\": true, \"customerId\": \"cust-1\", \"productIds\": [\"prod-7\"], \"keyId\": \"key-1\", \"subscriptionId\": \"sub-1\", \"productType\": \"API\", \"expiresAtMs\": null, \"storedAtMs\": 1792653978000}"
+        "aforoIdentityCached": "{\"v\": 2, \"active\": true, \"customerId\": \"cust-1\", \"productIds\": [\"prod-7\"], \"keyId\": \"key-1\", \"subscriptionId\": \"sub-1\", \"productType\": \"API\", \"expiresAtMs\": null, \"storedAtMs\": 1792653978000}"
       }
     },
     {
@@ -170,17 +181,17 @@
         "introspect": true
       },
       "vars": {
-        "aforoIdentityCached": "{\"v\":1,\"active\":"
+        "aforoIdentityCached": "{\"v\":2,\"active\":"
       }
     },
     {
-      "name": "an entry of another version is ignored",
+      "name": "an entry of another version is ignored (3.2.0 wrote version 1, without agentId)",
       "expect": {
         "entry": null,
         "introspect": true
       },
       "vars": {
-        "aforoIdentityCached": "{\"v\": 2, \"active\": true, \"storedAtMs\": 1792653973000}"
+        "aforoIdentityCached": "{\"v\": 1, \"active\": true, \"customerId\": \"cust-1\", \"productIds\": [\"prod-7\"], \"keyId\": \"key-1\", \"subscriptionId\": \"sub-1\", \"productType\": \"API\", \"expiresAtMs\": null, \"storedAtMs\": 1792653943000}"
       }
     },
     {

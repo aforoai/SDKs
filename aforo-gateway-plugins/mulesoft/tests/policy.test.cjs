@@ -5,7 +5,7 @@
  * The billing logic (the DataWeave scripts) is executed by
  * dataweave.test.cjs with the DataWeave CLI. This file checks everything
  * around it that a Mule runtime would otherwise be needed for:
- *   1. the package: pom (mule-policy, 3.2.0 = VERSION, public repositories
+ *   1. the package: pom (mule-policy, 3.3.0 = VERSION, public repositories
  *      only), mule-artifact.json, the policy definition (every MC3 property,
  *      defaults, the secret marked sensitive)
  *   2. the template agrees with the definition: every property is read
@@ -70,7 +70,7 @@ const MC3 = [
 
 // ── 1. Package ───────────────────────────────────────────────────────
 const VERSION = read('VERSION').trim();
-eq('VERSION', VERSION, '3.2.0');
+eq('VERSION', VERSION, '3.3.0');
 check('pom packaging is mule-policy', pom.indexOf('<packaging>mule-policy</packaging>') !== -1);
 eq('pom artifactId/version',
     (pom.match(/<artifactId>aforo-metering<\/artifactId>\s*<version>([^<]+)<\/version>/) || [])[1], VERSION);

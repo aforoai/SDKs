@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!--
-  Aforo Usage Metering 3.2.0 - Mule 4 custom policy template.
+  Aforo Usage Metering 3.3.0 - Mule 4 custom policy template.
 
   One API call:
     1. Configuration. Every policy property arrives as the attribute value
@@ -479,24 +479,51 @@ fun isExcludedPath(path, entries) = sizeOf(entries filter ((x) ->
 
 // ── MCP (JSON-RPC 2.0): one entry per tools/call, batches included ──
 // params._meta.agent_id is never read: the client does not name the agent.
+// A body that was read must be well-formed JSON-RPC 2.0, or the call is
+// refused with 400 before the API is called (see identity-decide): a lenient
+// MCP server could otherwise run a tool this policy did not see, unbilled.
+//   -32700 Parse error      not JSON, or empty. DataWeave's reader is strict:
+//                           no comments, trailing commas, BOM, NaN or text
+//                           after the value.
+//   -32600 Invalid Request  JSON, but neither one message object nor a
+//                           non-empty array of them; a message without
+//                           jsonrpc "2.0", with a method that is not a
+//                           string, or with jsonrpc, method or params given
+//                           twice; a tools/call naming its tool twice.
+//                           DataWeave reads the FIRST of a repeated key and
+//                           most MCP servers the LAST, so a body repeating
+//                           "method" as tools/list then tools/call would run
+//                           a tool that is never billed.
+fun howMany(v) = if (v is Array) sizeOf(v) else 0
+fun validMessage(m) =
+  if (not (m is Object)) false
+  else (howMany(m.*jsonrpc) == 1) and (m.jsonrpc == "2.0")
+    and (howMany(m.*method) <= 1) and (howMany(m.*params) <= 1)
+    and ((m.method == null) or (m.method is String))
+    and ((m.method != "tools/call") or (not (m.params is Object)) or (howMany(m.params.*name) <= 1))
 fun parseJsonRpc(text) =
-  if ((not (text is String)) or (text == "") or (sizeOf(text) > 1048576)) null
+  if ((not (text is String)) or (sizeOf(text) > 1048576)) null
   else do {
-    var parsed = dw::Runtime::try(() -> read(text, "application/json")).result
-    var messages = if (parsed is Array) parsed
-      else if ((parsed is Object) and (parsed.jsonrpc != null)) [parsed] else []
-    var rpc = messages filter ((m) -> (m is Object) and (m.jsonrpc == "2.0"))
-    var calls = (rpc filter ((m) -> m.method == "tools/call")) map ((m) -> do {
-      var params = if (m.params is Object) m.params else {}
-      var name = if (params.name is String) escaped(params.name, 64) else ""
-      ---
-      {
-        toolName: if (name == "") "unknown" else name,
-        id: if ((m.id is String) or (m.id is Number)) m.id else null
-      }
-    })
+    var attempt = dw::Runtime::try(() -> read(text, "application/json"))
+    var parsed = attempt.result
+    var messages = if (parsed is Array) parsed else if (parsed is Object) [parsed] else []
+    var malformed =
+      if (not attempt.success) {code: -32700, message: "Parse error"}
+      else if (isEmpty(messages) or (not isEmpty(messages filter ((m) -> not validMessage(m)))))
+        {code: -32600, message: "Invalid Request"}
+      else null
+    var calls = if (malformed != null) []
+      else (messages filter ((m) -> m.method == "tools/call")) map ((m) -> do {
+        var params = if (m.params is Object) m.params else {}
+        var name = if (params.name is String) escaped(params.name, 64) else ""
+        ---
+        {
+          toolName: if (name == "") "unknown" else name,
+          id: if ((m.id is String) or (m.id is Number)) m.id else null
+        }
+      })
     ---
-    if (isEmpty(rpc)) null else {calls: calls, other: sizeOf(rpc) - sizeOf(calls)}
+    {calls: calls, other: if (malformed != null) 0 else sizeOf(messages) - sizeOf(calls), malformed: malformed}
   }
 
 // ── Metric: metric-mappings (first match), then the fallback ──
@@ -517,7 +544,7 @@ var jsonrpc = if (isMcpPost) parseJsonRpc(vars.aforoRequestText) else null
 // A POST whose body was not read (chunked, over 1 MiB, or the read failed)
 // could be a tools/call, so it bills as one, fail-safe: otherwise a client
 // avoids billing and quota by sending Transfer-Encoding: chunked. An empty
-// body was read (""), so it is not this case.
+// body was read (""), so it is not this case: it is malformed.
 var unread = isMcpPost and (not (vars.aforoRequestText is String))
 var calls = if (unread) [{toolName: "unknown", id: null}]
   else if (jsonrpc != null) jsonrpc.calls else []
@@ -527,6 +554,8 @@ var tools = sizeOf(calls) > 0
 var plain = not isMcp
 var excluded = isExcludedPath(path, cfg.excludePaths)
 var cors = (method == "OPTIONS") and (header(attributes.headers, "access-control-request-method") != null)
+// A malformed MCP body is refused with 400, except on an excluded path.
+var malformed = if ((jsonrpc == null) or excluded or cors) null else jsonrpc.malformed
 
 var rawKey = header(attributes.headers, cfg.keyHeader)
 var key = trim(rawKey default "")
@@ -557,6 +586,9 @@ var keyProblem = if (key == "") "missing"
     plain: plain,
     calls: calls,
     otherMessages: if (jsonrpc != null) jsonrpc.other else 0,
+    // MCP_SERVER: the JSON-RPC error, {code, message}, a malformed body is
+    // refused with (400, before the API); null otherwise.
+    malformed: malformed,
     metric: plainMetric,
     toolMetric: if (tools) toolMetric else null,
     // The pre-flight check: only the metric this call bills, and nothing for
@@ -591,13 +623,15 @@ var keyProblem = if (key == "") "missing"
 //   fresh positive: age < identity-cache-ttl-s and before expiresAt
 //   fresh negative: age < identity-negative-ttl-s
 //   stale usable:   positive, age <= identity-stale-ttl-s, before expiresAt
+// Entries are version 2 (3.3.0 added the key's agentId); an entry of another
+// version is not used, so the key is introspected again.
 output application/java
 var cfg = vars.aforoCfg
 var req = vars.aforoReq
 var now = req.startMs
 var text = if (vars.aforoIdentityCached is String) vars.aforoIdentityCached else ""
 var parsed = if (text == "") null else dw::Runtime::try(() -> read(text, "application/json")).result
-var entry = if ((parsed is Object) and (parsed.v == 1) and (parsed.storedAtMs is Number) and (parsed.active is Boolean)) parsed else null
+var entry = if ((parsed is Object) and (parsed.v == 2) and (parsed.storedAtMs is Number) and (parsed.active is Boolean)) parsed else null
 var age = if (entry == null) 0 else now - entry.storedAtMs
 var beforeExpiry = (entry != null) and ((entry.expiresAtMs == null) or (now < entry.expiresAtMs))
 var freshPositive = (entry != null) and (entry.active == true) and beforeExpiry and (age >= 0) and (age < cfg.identityTtlS * 1000)
@@ -642,6 +676,9 @@ var staleUsable = (entry != null) and (entry.active == true) and beforeExpiry an
 //   outcome "allow"              identified: quota, then upstream, then metered
 //   outcome "allow-unidentified" identity-fail-open: upstream, not metered
 //   outcome "reject"             answered here: {status, headers, body}
+// A call that would be let through but carries a malformed MCP body (see the
+// request script) is refused with 400 and a JSON-RPC error instead: after
+// the key is checked, so only a caller with a good key learns why.
 output application/java
 var cfg = vars.aforoCfg
 var req = vars.aforoReq
@@ -675,6 +712,10 @@ var answer =
     var body = if ((parsed is Object) and (parsed.data is Object)) parsed.data else parsed
     var expiresAtMs = if (body is Object) epochMs(body.expiresAt) else null
     var customerId = if (body is Object) clean(str(body.customerId), 64) else null
+    // The customer's agent when the key is an agent credential (AI_AGENT and
+    // MCP_SERVER keys are), else null. Aforo agent ids are at most 36
+    // characters; anything else is ignored and the events fall back.
+    var agentId = if (body is Object) clean(str(body.agentId), 36) else null
     var productIds = if (body is Object)
       (((if (body.productIds is Array) body.productIds else []) ++ (if (body.productId != null) [body.productId] else []))
         map trim(str($))) filter ($ != "")
@@ -688,9 +729,10 @@ var answer =
     else {
       kind: "active",
       entry: {
-        v: 1,
+        v: 2,
         active: true,
         customerId: customerId,
+        agentId: agentId,
         productIds: productIds,
         keyId: clean(str(body.keyId), 128),
         subscriptionId: clean(str(body.subscriptionId), 128),
@@ -710,12 +752,14 @@ fun fromEntry(entry, source) =
     source: source,
     identity: {
       customerId: entry.customerId,
+      agentId: entry.agentId,
       keyId: entry.keyId,
       subscriptionId: entry.subscriptionId
     }
   }
 
-var decision =
+var malformed = req.plan.malformed
+var access =
   if (not isEmpty(cfg.problems))
     reject(503, "Aforo policy is not configured", {"Retry-After": "60"}, "configuration: " ++ (cfg.problems joinBy "; "))
   else if (req.keyProblem == "missing") reject(401, "No API key found in request", {}, "no key")
@@ -727,11 +771,20 @@ var decision =
   else if (cfg.identityFailOpen) {outcome: "allow-unidentified", source: "fail-open"}
   else reject(503, "Access check unavailable", {"Retry-After": "5"}, "introspection unavailable")
 
+// JSON-RPC 2.0 says a parse error answers with id null; MCP's HTTP transport
+// says 400 for input the server cannot accept.
+var decision =
+  if ((malformed != null) and ((access.outcome == "allow") or (access.outcome == "allow-unidentified")))
+    {outcome: "reject", status: 400, headers: {},
+     body: {jsonrpc: "2.0", id: null, error: {code: malformed.code, message: malformed.message}},
+     reason: "malformed MCP request (" ++ malformed.message ++ ")"}
+  else access
+
 var cacheWrite =
   if (answer.kind == "active")
     (if ((cfg.identityTtlS > 0) or (cfg.identityStaleTtlS > 0)) answer.entry else null)
   else if (answer.kind == "inactive")
-    (if (cfg.identityNegativeTtlS > 0) {v: 1, active: false, storedAtMs: now} else null)
+    (if (cfg.identityNegativeTtlS > 0) {v: 2, active: false, storedAtMs: now} else null)
   else null
 
 var quota =
@@ -749,11 +802,14 @@ decision ++ {
   warn:
     if (answer.kind == "failed")
       {kind: "introspection", message: "[aforo-metering] introspection failed (" ++ answer.reason ++ "): " ++
-        (if (decision.outcome == "allow") "using the cached answer"
-         else if (decision.outcome == "allow-unidentified") "identity-fail-open is on, the call passes unchecked and unmetered"
-         else "answering " ++ str(decision.status)) ++ ". Repeats suppressed for 60 s."}
+        (if (access.outcome == "allow") "using the cached answer"
+         else if (access.outcome == "allow-unidentified") "identity-fail-open is on, the call passes unchecked and unmetered"
+         else "answering " ++ str(access.status)) ++ ". Repeats suppressed for 60 s."}
     else if ((decision.reason default "") startsWith "configuration")
       {kind: "configuration", message: "[aforo-metering] policy not configured: " ++ (cfg.problems joinBy "; ") ++ ". Every call gets 503."}
+    else if ((decision.reason default "") startsWith "malformed MCP")
+      {kind: "mcp-malformed", message: "[aforo-metering] MCP request refused with 400 (JSON-RPC " ++ malformed.message ++
+        "): the body is not well-formed JSON-RPC 2.0, so the API was not called and nothing was billed. Repeats suppressed for 60 s."}
     else if (not isEmpty(cfg.warnings))
       {kind: "configuration", message: "[aforo-metering] " ++ (cfg.warnings joinBy "; ")}
     else null
@@ -1028,11 +1084,14 @@ vars.aforoForwardAttributes]]></ee:set-attributes>
 // id, and the upstream's RESPONSE headers (the client cannot set them).
 //   API          one event
 //   AGENTIC_API  traceId = trace-id-header (X-Aforo-Trace-Id), else the request id
-//   AI_AGENT     agentId = X-Aforo-Agent-Id, else agent-id, else the product id;
-//                sessionId = X-Aforo-Session-Id, else the request id; traceId = sessionId
+//   AI_AGENT     agentId = X-Aforo-Agent-Id, else the key's agent, else agent-id,
+//                else the product id; sessionId = X-Aforo-Session-Id, else the
+//                request id; traceId = sessionId
 //   MCP_SERVER   one event per tools/call; agentId = X-Aforo-Agent-Id, else the
-//                customer; sessionId = X-Aforo-Session-Id, else the upstream's
-//                Mcp-Session-Id (hashed when too long)
+//                key's agent, else the customer; sessionId = X-Aforo-Session-Id,
+//                else the upstream's Mcp-Session-Id (hashed when too long)
+// The key's agent is the agentId introspection returns for an agent
+// credential: each of a customer's agents is billed as itself.
 // A present but unusable identity header skips the event rather than billing
 // a different identity.
 import * from dw::Crypto
@@ -1056,6 +1115,7 @@ fun header(hs, name) = do {
 }
 fun clean(v, max) =
   if ((v is String) and (v != "") and (sizeOf(v) <= max) and (not (v contains /[\x00-\x1F\x7F]/))) v else null
+var keyAgent = if (identity == null) null else clean(str(identity.agentId), MAX.agentId)
 fun pct(ch) = do {
   var c = charCode(ch)
   ---
@@ -1133,7 +1193,7 @@ var toolEvents = if ((skipReason != null) or (not plan.tools) or (toolProblem !=
       idempotencyKey: "mcp:" ++ cfg.tenantId ++ ":" ++ requestId ++ ":" ++ ((i + 1) as String) ++ ":" ++ tool,
       occurredAt: occurredAt,
       toolName: tool,
-      agentId: mcpAgent.value default customerId,
+      agentId: mcpAgent.value default (keyAgent default customerId),
       (sessionId: mcpSession.value) if (mcpSession.value != null),
       executionDurationMs: elapsed
     }
@@ -1163,7 +1223,7 @@ var plainEvents = if ((skipReason != null) or (not plan.plain) or (plainProblem 
     idempotencyKey: requestId,
     occurredAt: occurredAt,
     (traceId: traceHeader.value default requestId) if (plan.productType == "AGENTIC_API"),
-    (agentId: aiAgent.value default (if (cfg.agentId != "") cfg.agentId else clean(cfg.productId, MAX.agentId))) if (plan.productType == "AI_AGENT"),
+    (agentId: aiAgent.value default (keyAgent default (if (cfg.agentId != "") cfg.agentId else clean(cfg.productId, MAX.agentId)))) if (plan.productType == "AI_AGENT"),
     (sessionId: aiSessionId) if (plan.productType == "AI_AGENT"),
     (traceId: aiSessionId) if (plan.productType == "AI_AGENT")
   }]
@@ -1737,11 +1797,14 @@ var named = (if (sizeOf(gone) > MAX_NAMED) gone[0 to (MAX_NAMED - 1)] else gone)
 // id, and the upstream's RESPONSE headers (the client cannot set them).
 //   API          one event
 //   AGENTIC_API  traceId = trace-id-header (X-Aforo-Trace-Id), else the request id
-//   AI_AGENT     agentId = X-Aforo-Agent-Id, else agent-id, else the product id;
-//                sessionId = X-Aforo-Session-Id, else the request id; traceId = sessionId
+//   AI_AGENT     agentId = X-Aforo-Agent-Id, else the key's agent, else agent-id,
+//                else the product id; sessionId = X-Aforo-Session-Id, else the
+//                request id; traceId = sessionId
 //   MCP_SERVER   one event per tools/call; agentId = X-Aforo-Agent-Id, else the
-//                customer; sessionId = X-Aforo-Session-Id, else the upstream's
-//                Mcp-Session-Id (hashed when too long)
+//                key's agent, else the customer; sessionId = X-Aforo-Session-Id,
+//                else the upstream's Mcp-Session-Id (hashed when too long)
+// The key's agent is the agentId introspection returns for an agent
+// credential: each of a customer's agents is billed as itself.
 // A present but unusable identity header skips the event rather than billing
 // a different identity.
 import * from dw::Crypto
@@ -1765,6 +1828,7 @@ fun header(hs, name) = do {
 }
 fun clean(v, max) =
   if ((v is String) and (v != "") and (sizeOf(v) <= max) and (not (v contains /[\x00-\x1F\x7F]/))) v else null
+var keyAgent = if (identity == null) null else clean(str(identity.agentId), MAX.agentId)
 fun pct(ch) = do {
   var c = charCode(ch)
   ---
@@ -1842,7 +1906,7 @@ var toolEvents = if ((skipReason != null) or (not plan.tools) or (toolProblem !=
       idempotencyKey: "mcp:" ++ cfg.tenantId ++ ":" ++ requestId ++ ":" ++ ((i + 1) as String) ++ ":" ++ tool,
       occurredAt: occurredAt,
       toolName: tool,
-      agentId: mcpAgent.value default customerId,
+      agentId: mcpAgent.value default (keyAgent default customerId),
       (sessionId: mcpSession.value) if (mcpSession.value != null),
       executionDurationMs: elapsed
     }
@@ -1872,7 +1936,7 @@ var plainEvents = if ((skipReason != null) or (not plan.plain) or (plainProblem 
     idempotencyKey: requestId,
     occurredAt: occurredAt,
     (traceId: traceHeader.value default requestId) if (plan.productType == "AGENTIC_API"),
-    (agentId: aiAgent.value default (if (cfg.agentId != "") cfg.agentId else clean(cfg.productId, MAX.agentId))) if (plan.productType == "AI_AGENT"),
+    (agentId: aiAgent.value default (keyAgent default (if (cfg.agentId != "") cfg.agentId else clean(cfg.productId, MAX.agentId)))) if (plan.productType == "AI_AGENT"),
     (sessionId: aiSessionId) if (plan.productType == "AI_AGENT"),
     (traceId: aiSessionId) if (plan.productType == "AI_AGENT")
   }]

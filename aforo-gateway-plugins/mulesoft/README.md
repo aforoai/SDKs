@@ -2,7 +2,7 @@
 
 One custom policy, **`aforo-metering`**, that Aforo applies to an API instance in Anypoint API Manager. On every call it checks the end customer's **Aforo API key**, refuses a customer whose hard limit is used up (**429**), lets the call through, and sends the call's usage to Aforo after the response. Your API needs no Aforo code.
 
-**Version:** 3.2.0 · Apache-2.0 · [Changelog](CHANGELOG.md) · [User guide](USER_GUIDE.md)
+**Version:** 3.3.0 · Apache-2.0 · [Changelog](CHANGELOG.md) · [User guide](USER_GUIDE.md)
 
 Target: **Mule 4 runtimes as API gateways** (CloudHub, CloudHub 2.0, Runtime Fabric, hybrid), Mule 4.4 or later, Java 8, 11 or 17. Flex Gateway is not covered (it needs a separate PDK policy).
 
@@ -14,7 +14,7 @@ Aforo's organization service does this when you connect your Anypoint org and de
 
 | What | Where | Notes |
 |---|---|---|
-| Policy asset `aforo-metering` **3.2.0** | your org's Exchange, groupId = your **Anypoint organization id** | the jar `aforo-metering-3.2.0-mule-policy.jar` plus its definition [`aforo-metering.yaml`](aforo-metering/aforo-metering.yaml) (classifier `policy-definition`) |
+| Policy asset `aforo-metering` **3.3.0** | your org's Exchange, groupId = your **Anypoint organization id** | the jar `aforo-metering-3.3.0-mule-policy.jar` plus its definition [`aforo-metering.yaml`](aforo-metering/aforo-metering.yaml) (classifier `policy-definition`) |
 | The policy, applied to each API instance | API Manager, per API instance (and environment) | with the [configuration properties](USER_GUIDE.md#configuration-properties) for the Aforo product it sells: `aforo-product-id`, `product-type`, metrics, quota |
 | The product ↔ API instance mapping | Aforo, `gateway_product_meterings` | provider `mulesoft`, `gateway_resource_id` = the API instance id |
 
@@ -29,8 +29,8 @@ curl https://api.example.com/v1/orders -H "x-api-key: sk_live_…"
 ```
 
 - The key is either an `sk_live_…` / `sk_test_…` key from the storefront, or, for AI_AGENT and MCP_SERVER products, the **client secret** of an agent credential (48 lowercase hex characters). The policy does not judge the shape: Aforo does. Only a missing key, one longer than 1024 characters or one with control characters is refused without asking.
-- The policy asks Aforo: `POST {introspect-url}` with `{"key": "<the key>"}` and `X-API-Key: {aforo-api-key}` (the policy's own `usage:ingest` key; the tenant comes from it). Aforo answers `{"active": true, "keyId", "customerId", "subscriptionId", "subscriptionIds", "productIds", "productType", "scopes", "expiresAt"}` or exactly `{"active": false}`, bare or inside `{"success", "data"}`.
-- **Allowed** only when the key is active and its `productIds` contain this API instance's `aforo-product-id`. The customer billed is the answer's `customerId`, never anything the client sends.
+- The policy asks Aforo: `POST {introspect-url}` with `{"key": "<the key>"}` and `X-API-Key: {aforo-api-key}` (the policy's own `usage:ingest` key; the tenant comes from it). Aforo answers `{"active": true, "keyId", "customerId", "agentId", "subscriptionId", "subscriptionIds", "productIds", "productType", "scopes", "expiresAt"}` or exactly `{"active": false}`, bare or inside `{"success", "data"}`. `agentId` is the customer's agent when the key is an agent credential, else null (pricing-service sends it since 2026-12; an Aforo that does not is treated as null).
+- **Allowed** only when the key is active and its `productIds` contain this API instance's `aforo-product-id`. The customer billed is the answer's `customerId`, never anything the client sends; for an agent credential the agent billed is the answer's `agentId` (see [Product types](#product-types)).
 - The `x-api-key` header is **removed** before the request reaches your API (as Kong's `hide_credentials`).
 
 ## Responses
@@ -40,6 +40,7 @@ curl https://api.example.com/v1/orders -H "x-api-key: sk_live_…"
 | **401** | no key | `{"message":"No API key found in request"}` | no |
 | **401** | unknown, revoked, suspended, expired, another tenant's, or no live subscription (Aforo answers all of these `{"active":false}`) | `{"message":"Invalid authentication credentials"}` | no |
 | **403** | active key whose subscriptions do not include this product (`productIds` may be `[]`) | `{"message":"This API key does not grant access to this API"}` | no |
+| **400** | MCP_SERVER only: a POST body that is not well-formed JSON-RPC 2.0 (see [Product types](#product-types)), on a path that is not excluded; checked after the key | `{"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"Parse error"}}`, or code `-32600` `"Invalid Request"` | no |
 | **429** | the pre-flight quota check said DENY | `{"message": "<reason>", "retryAfter": <s>}`, header `Retry-After: <s>` = max(1, ceil(retryAfterMs / 1000)), 60 when Aforo gives none | no |
 | **503** | Aforo's introspection did not answer and no cached answer may be used | `{"message":"Access check unavailable"}`, `Retry-After: 5` | no |
 | **503** | the quota check did not answer and `quota-fail-open` is `false` | `{"message":"Quota check unavailable"}`, `Retry-After: 1` | no |
@@ -68,8 +69,14 @@ Trusted sources only: the introspected key, the policy configuration, the gatewa
 |---|---|---|
 | `API` (default) | 1 | none |
 | `AGENTIC_API` | 1 | `traceId` = upstream `X-Aforo-Trace-Id` (name: `trace-id-header`), else the gateway request id (one call, one goal). The client's `traceparent` only travels in `event.trace`: it never names the trace and never changes the type. |
-| `AI_AGENT` | 1 | `agentId` = upstream `X-Aforo-Agent-Id`, else `agent-id`, else the Aforo product id. `sessionId` = upstream `X-Aforo-Session-Id`, else the gateway request id. `traceId` = `sessionId`. Request headers such as `X-Agent-Id` are never read. |
-| `MCP_SERVER` | 1 per JSON-RPC `tools/call`, batches included; **0** for `initialize`, `tools/list`, `ping` and notifications, which are also never quota-refused (when the body could be read: see [Known differences](#known-differences-from-kong-and-apigee)) | `toolName` from the body (`unknown` when missing); `agentId` = upstream `X-Aforo-Agent-Id`, else the customer (never `params._meta.agent_id`); `sessionId` = upstream `X-Aforo-Session-Id`, else the upstream's `Mcp-Session-Id` **response** header (hashed when longer than 64 characters). |
+| `AI_AGENT` | 1 | `agentId` = upstream `X-Aforo-Agent-Id`, else the key's agent (the introspection answer's `agentId`: each of a customer's agent credentials bills as its own agent), else `agent-id`, else the Aforo product id. `sessionId` = upstream `X-Aforo-Session-Id`, else the gateway request id. `traceId` = `sessionId`. Request headers such as `X-Agent-Id` are never read. |
+| `MCP_SERVER` | 1 per JSON-RPC `tools/call`, batches included; **0** for `initialize`, `tools/list`, `ping` and notifications, which are also never quota-refused (when the body could be read: see [Known differences](#known-differences-from-kong-and-apigee)) | `toolName` from the body (`unknown` when missing); `agentId` = upstream `X-Aforo-Agent-Id`, else the key's agent (as for AI_AGENT), else the customer (never `params._meta.agent_id`); `sessionId` = upstream `X-Aforo-Session-Id`, else the upstream's `Mcp-Session-Id` **response** header (hashed when longer than 64 characters). |
+
+**MCP request bodies must be well-formed JSON-RPC 2.0.** On an `MCP_SERVER` product a POST body that the policy read (see [Known differences](#known-differences-from-kong-and-apigee) for bodies it does not read) is refused with **400** and a JSON-RPC error, before your API is called and without billing, when it is:
+- not JSON, or empty: `-32700` `Parse error` (no comments, trailing commas, byte-order mark, `NaN` or text after the value);
+- JSON but neither one message object nor a non-empty array of them, or any message without `"jsonrpc": "2.0"`, with a `method` that is not a string, or with `jsonrpc`, `method` or `params` given twice, or a `tools/call` whose `params` name the tool twice: `-32600` `Invalid Request`.
+
+Without this, a lenient MCP server could run a tool the policy never billed: a body without `jsonrpc`, or one that repeats `"method"` (`tools/list`, then `tools/call`), since DataWeave reads the first of a repeated key and most JSON parsers the last. A batch with one bad message is refused whole. Excluded paths are not checked. The key is checked first, so a caller without a good key still gets 401 or 403. Each refusal is logged at WARN at most once a minute (`MCP request refused with 400`).
 
 Every event carries `customerId`, `metricName`, `quantity`, `idempotencyKey` (a UUID the policy mints per call; for MCP `mcp:{tenant}:{id}:{n}:{tool}`; never a client header), `occurredAt`, `productType`, `executionStatus`, `endpointPath`, `httpMethod`, `statusCode`, `responseTimeMs`, `trace` (the client's trace headers, for correlation only) and `metadata` (`gateway: mulesoft`, `productId`, `keyId`, …).
 
@@ -118,7 +125,7 @@ The pending store's size is counted from a key listing, since the ObjectStore ha
 ```bash
 cd aforo-gateway-plugins/mulesoft/aforo-metering
 docker run --rm -v "$PWD":/src -v "$HOME/.m2":/root/.m2 -w /src eclipse-temurin:17 ./mvnw -B -ntp clean package
-# -> target/aforo-metering-3.2.0-mule-policy.jar
+# -> target/aforo-metering-3.3.0-mule-policy.jar
 ```
 
 Everything resolves from MuleSoft's public repository (`repository.mulesoft.org/releases`) and Maven Central: no Anypoint or Nexus EE credentials. The policy bundles the HTTP connector 1.10.3, the ObjectStore connector 1.2.2, the Java module 1.2.16 and the secure configuration property module 1.2.7. `./mvnw deploy -Danypoint.org.id=<org id>` publishes the jar and the definition to your Exchange (credentials in `~/.m2/settings.xml`, server id `exchange-server`).
@@ -146,7 +153,7 @@ There is no Mule 4 runtime that runs a custom policy offline: policies need the 
 
 - That the gateway applies the policy: the Handlebars rendering of `={{property}}` attribute values (double braces HTML-escape, the XML parser decodes), the `{{#if encrypted}}` block, and encrypted `aforo-api-key` values.
 - **Key removal**: `propagateMessageTransformations="true"` on `http-policy:source` and the Java module rebuilding `HttpRequestAttributes` without the header (what MuleSoft's own `http-transform:remove-headers` does). If the runtime refuses it, the call still goes through, with the header, and the policy logs `could not remove the x-api-key header`.
-- **Refusals**: the listener building the 401/403/429/503 response from `HttpPolicyResponseAttributes`.
+- **Refusals**: the listener building the 400/401/403/429/503 response from `HttpPolicyResponseAttributes`.
 - That an API error (APIkit 404, 5xx) reaches the policy's `on-error-propagate` with the error response's status, and that propagating it leaves the client's response unchanged.
 - That the gateway's Handlebars renders the pending store's `{{#if}}…{{else}}…{{/if}}` attributes (checked here with Handlebars.js only; the gateway uses its own implementation).
 - Batching under real load: that calls queue behind `async maxConcurrency="16"`, that a queued call's entry is claimed by an earlier delivery, and the `OS:KEY_NOT_FOUND` claim under real concurrency (read from the ObjectStore connector 1.2.2's code, not run).
@@ -164,6 +171,7 @@ There is no Mule 4 runtime that runs a custom policy offline: policies need the 
 
 - A quota WARN is not marked with `X-RateLimit-Warning` on the response (the response attributes are not rebuilt).
 - The MCP request body is read for `tools/call` detection only when the request declares its length (`Content-Length`, no `Transfer-Encoding`) and it is at most 1 MiB. A POST that is chunked, or over 1 MiB, may be a `tools/call`, so it is billed as **one** `tools/call` with `toolName: unknown` and the tool-call metric, quota check included, and a WARN `MCP request body not read (...)` is logged, at most once a minute per reason (DEBUG in between). This is fail-safe: without it a client avoids billing by sending `Transfer-Encoding: chunked`. The cost is that a chunked `initialize` or `tools/list` bills as a tool call too and can get a 429, and a chunked batch bills as one. Clients that send `Content-Length` are unaffected. An error in the detection itself is logged at WARN and billed the same way; it never refuses the call. Mule gives DataWeave no way to read only the first 1 MiB of a repeatable stream without buffering all of it, so an undeclared length is not read at all.
+- A malformed MCP request body (not JSON-RPC 2.0) is refused here with 400; Kong and Apigee pass it to the API unbilled.
 - A JSON-RPC error inside a 2xx MCP answer is not detected: the response body is streamed to the client and not read. MCP events are classified by HTTP status only.
 - Quantity comes from `X-Aforo-Quantity` or is 1; there is no `response_size` option.
 - No CORS bypass: apply MuleSoft's CORS policy before this one if browsers call the API.
