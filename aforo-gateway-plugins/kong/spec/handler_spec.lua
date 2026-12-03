@@ -2923,3 +2923,276 @@ describe("aforo-metering handler", function()
         end)
     end)
 end)
+
+-- ── MCP tool-call outcome from the upstream's answer (2.8.5) ────────────────
+-- A tool that fails inside an HTTP 200 (a JSON-RPC error, or isError: true)
+-- used to be metered SUCCESS, because the status came from the HTTP code only.
+describe("MCP tool-call outcome from the answer", function()
+    local dict
+    local function conf(o)
+        local c = {
+            aforo_endpoint = "http://ingestor.test/v1/ingest/batch",
+            api_key = "sk_A", tenant_id = "tenantA", default_metric = "tool_calls",
+            product_type = "MCP_SERVER",
+            exclude_paths = { "/health" }, exclude_status_codes = {},
+        }
+        for k, v in pairs(o or {}) do c[k] = v end
+        return c
+    end
+    local function call(id, name)
+        return { jsonrpc = "2.0", id = id, method = "tools/call", params = { name = name or "send_sms" } }
+    end
+    -- Body filter, as nginx drives it: each chunk, then the last (empty) one.
+    local function stream(c, chunks)
+        for _, chunk in ipairs(chunks) do
+            ngx.arg = { chunk, false }
+            handler:body_filter(c)
+            assert.equals(chunk, ngx.arg[1])   -- passed through unchanged
+        end
+        ngx.arg = { "", true }
+        handler:body_filter(c)
+        ngx.arg = nil
+    end
+    -- One MCP POST: request body, upstream answer (chunks), response headers, status.
+    local function request(c, opts)
+        mock_kong.request._headers = {}
+        mock_kong.response._headers = opts.response or { ["Content-Type"] = "application/json" }
+        mock_kong.ctx.shared = {
+            aforo_jwt_claims = { signature_verified = true, customer_id = "cust_a" },
+            aforo_raw_body = opts.body,
+            aforo_mcp_answer = opts.no_capture and nil or { parts = {}, size = 0 },
+        }
+        local m, p, st = mock_kong.request.get_method, mock_kong.request.get_path, mock_kong.response.get_status
+        mock_kong.request.get_method = function() return "POST" end
+        mock_kong.request.get_path = function() return "/mcp" end
+        mock_kong.response.get_status = function() return opts.status or 200 end
+        if opts.answer then stream(c, type(opts.answer) == "table" and opts.answer or { opts.answer }) end
+        ngx.var = { request_id = opts.request_id or "kongreq" }
+        handler:log(c)
+        ngx.var = nil
+        mock_kong.request.get_method, mock_kong.request.get_path, mock_kong.response.get_status = m, p, st
+    end
+    local function statuses(c)
+        local out = {}
+        for i, e in ipairs(dict.store[handler._buffer_key(c)] or {}) do
+            out[i] = cjson.decode(e).executionStatus
+        end
+        return out
+    end
+
+    before_each(function()
+        dict = new_shared_dict()
+        ngx.shared.aforo_buffer = dict
+        ngx.timers = {}
+    end)
+
+    it("meters a tool that failed inside a 200 as ERROR, a timeout as TIMEOUT, the rest SUCCESS", function()
+        local c = conf()
+        local body = cjson.encode({ call(4), call(5, "check_balance"), call(6), call(7) })
+        local answer = cjson.encode({
+            { jsonrpc = "2.0", id = 4, result = { content = { { type = "text", text = "sent" } }, isError = false } },
+            { jsonrpc = "2.0", id = 5, result = { content = {} } },
+            { jsonrpc = "2.0", id = 6, result = { content = { { type = "text", text = "bad number" } }, isError = true } },
+            { jsonrpc = "2.0", id = 7, error = { code = -32001, message = "Request timed out" } },
+        })
+        request(c, { body = body, answer = answer })
+        assert.same({ "SUCCESS", "SUCCESS", "ERROR", "TIMEOUT" }, statuses(c))
+    end)
+
+    it("meters a JSON-RPC error (unknown tool, bad params) as ERROR", function()
+        local c = conf()
+        request(c, { body = cjson.encode(call(1, "no_such_tool")),
+                     answer = cjson.encode({ jsonrpc = "2.0", id = 1,
+                                             error = { code = -32602, message = "Unknown tool" } }) })
+        assert.same({ "ERROR" }, statuses(c))
+    end)
+
+    it("reads the answer from an SSE stream split across chunks, with CRLF and multi-line data", function()
+        local c = conf()
+        local sse = "event: message\r\nid: 1\r\n"
+            .. "data: {\"jsonrpc\":\"2.0\",\r\n"
+            .. "data: \"method\":\"notifications/progress\",\"params\":{}}\r\n\r\n"
+            .. "event: message\r\n"
+            .. "data: {\"jsonrpc\":\"2.0\",\"id\":9,\"result\":{\"content\":[],\"isError\":true}}\r\n\r\n"
+        request(c, { body = cjson.encode(call(9)),
+                     response = { ["Content-Type"] = "text/event-stream" },
+                     answer = { sse:sub(1, 40), sse:sub(41, 120), sse:sub(121) } })
+        assert.same({ "ERROR" }, statuses(c))
+        assert.equals(2, #handler._sse_messages(sse))
+    end)
+
+    it("keeps the HTTP outcome when the answer was not seen or does not answer the call", function()
+        local c = conf()
+        local ok_result = cjson.encode({ jsonrpc = "2.0", id = 1, result = { isError = true } })
+        -- compressed
+        request(c, { body = cjson.encode(call(1)), answer = ok_result,
+                     response = { ["Content-Type"] = "application/json", ["Content-Encoding"] = "gzip" } })
+        -- larger than the cap
+        request(c, { body = cjson.encode(call(1)), answer = { string.rep("x", 1048577) } })
+        -- not JSON
+        request(c, { body = cjson.encode(call(1)), answer = "<html>oops</html>" })
+        -- an answer to another id; and the string "1" is not the number 1
+        request(c, { body = cjson.encode(call(2)), answer = ok_result })
+        request(c, { body = cjson.encode(call("1")), answer = ok_result })
+        -- a stream that closed before the answer
+        request(c, { body = cjson.encode(call(1)), response = { ["Content-Type"] = "text/event-stream" },
+                     answer = "event: message\ndata: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\"}\n\n" })
+        -- nothing kept (no answer capture)
+        request(c, { body = cjson.encode(call(1)), no_capture = true })
+        assert.same({ "SUCCESS", "SUCCESS", "SUCCESS", "SUCCESS", "SUCCESS", "SUCCESS", "SUCCESS" }, statuses(c))
+    end)
+
+    it("leaves a non-2xx answer its HTTP outcome, whatever the body says", function()
+        local c = conf()
+        request(c, { body = cjson.encode(call(1)), status = 400,
+                     answer = cjson.encode({ jsonrpc = "2.0", id = 1, result = { isError = false } }) })
+        request(c, { body = cjson.encode(call(1)), status = 503,
+                     answer = cjson.encode({ jsonrpc = "2.0", id = 1, result = { isError = false } }) })
+        assert.same({ "VALIDATION_FAILED", "ERROR" }, statuses(c))
+    end)
+
+    it("does not keep an answer, or touch the body, when nothing asked for it", function()
+        mock_kong.ctx.shared = {}
+        ngx.arg = { "chunk", false }
+        handler:body_filter(conf())
+        assert.equals("chunk", ngx.arg[1])
+        assert.is_nil(mock_kong.ctx.shared.aforo_mcp_answer)
+        ngx.arg = nil
+    end)
+
+    it("the access phase keeps the answer only for a POST with a tools/call that has an id", function()
+        local function access(body, method)
+            mock_kong.ctx.shared = {}
+            mock_kong.request._headers = {}
+            local m, b = mock_kong.request.get_method, mock_kong.request.get_raw_body
+            mock_kong.request.get_method = function() return method or "POST" end
+            mock_kong.request.get_raw_body = function() return body end
+            local req = ngx.req
+            ngx.req = { get_body_file = function() return nil end }
+            handler:access(conf())
+            ngx.req = req
+            mock_kong.request.get_method, mock_kong.request.get_raw_body = m, b
+            return mock_kong.ctx.shared.aforo_mcp_answer ~= nil
+        end
+        assert.is_true(access(cjson.encode(call(1))))
+        assert.is_true(access(cjson.encode({ { jsonrpc = "2.0", id = 1, method = "ping" }, call(2) })))
+        assert.is_false(access('{"jsonrpc":"2.0","method":"tools/call","params":{"name":"t"}}'))  -- no id
+        assert.is_false(access('{"jsonrpc":"2.0","id":1,"method":"tools/list"}'))
+        assert.is_false(access(cjson.encode(call(1)), "GET"))
+    end)
+end)
+
+-- ── MCP_SERVER request bodies (2.8.5) ────────────────────────────────────────
+-- A body that is not JSON-RPC 2.0 used to reach the API unbilled, and one
+-- over 1 MB was not read and so not billed: both let a tool run for free.
+describe("MCP_SERVER request bodies", function()
+    local dict
+    local function conf(o)
+        local c = {
+            aforo_endpoint = "http://ingestor.test/v1/ingest/batch",
+            api_key = "sk_A", tenant_id = "tenantA", default_metric = "tool_calls",
+            product_type = "MCP_SERVER",
+            exclude_paths = { "/mcp/health" }, exclude_status_codes = {},
+        }
+        for k, v in pairs(o or {}) do c[k] = v end
+        return c
+    end
+    -- Access, then (unless refused) log. opts: body (nil = not readable), method, path, log.
+    local function request(c, opts)
+        mock_kong.request._headers = {}
+        mock_kong.response._headers = { ["Content-Type"] = "application/json" }
+        mock_kong.response._exit = nil
+        mock_kong.ctx.shared = { aforo_jwt_claims = { signature_verified = true, customer_id = "cust_a" } }
+        local m, p, b = mock_kong.request.get_method, mock_kong.request.get_path, mock_kong.request.get_raw_body
+        mock_kong.request.get_method = function() return opts.method or "POST" end
+        mock_kong.request.get_path = function() return opts.path or "/mcp" end
+        mock_kong.request.get_raw_body = function() return opts.body end
+        local req = ngx.req
+        ngx.req = { get_body_file = function() return nil end }
+        handler:access(c)
+        ngx.req = req
+        if opts.log ~= false and not mock_kong.response._exit then
+            ngx.var = { request_id = opts.request_id or "kongreq" }
+            handler:log(c)
+            ngx.var = nil
+        end
+        mock_kong.request.get_method, mock_kong.request.get_path, mock_kong.request.get_raw_body = m, p, b
+        return mock_kong.response._exit
+    end
+    local function buffered(c)
+        local out = {}
+        for i, e in ipairs(dict.store[handler._buffer_key(c)] or {}) do out[i] = cjson.decode(e) end
+        return out
+    end
+
+    before_each(function()
+        dict = new_shared_dict()
+        ngx.shared.aforo_buffer = dict
+        ngx.timers = {}
+    end)
+
+    it("refuses a POST that is not JSON-RPC 2.0 with 400 and a JSON-RPC error, and bills nothing", function()
+        local c = conf()
+        local cases = {
+            { "not json at all", -32700 },
+            { "", -32700 },
+            { '{"jsonrpc":"2.0","method":"tools/call",}', -32700 },              -- trailing comma
+            { '{"method":"tools/call","id":1,"params":{"name":"send_sms"}}', -32600 }, -- no jsonrpc
+            { '{"jsonrpc":"1.0","method":"tools/call","id":1}', -32600 },
+            { '{"jsonrpc":"2.0","method":5,"id":1}', -32600 },
+            { '{"jsonrpc":"2.0","id":1}', -32600 },                                -- neither request nor response
+            { '[]', -32600 }, { '{}', -32600 }, { '42', -32600 }, { 'null', -32600 },
+            { '[{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"a"}},{"id":2,"method":"tools/call"}]', -32600 },
+        }
+        for _, case in ipairs(cases) do
+            local exit = request(c, { body = case[1] })
+            assert.is_table(exit, case[1])
+            assert.equals(400, exit.status)
+            assert.equals("2.0", exit.body.jsonrpc)
+            assert.equals(cjson.null, exit.body.id)
+            assert.equals(case[2], exit.body.error.code, case[1])
+        end
+        assert.equals(0, #buffered(c))
+    end)
+
+    it("lets well-formed messages through: requests, notifications, a client's response, batches", function()
+        local c = conf()
+        for _, body in ipairs({
+            '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}',
+            '{"jsonrpc":"2.0","method":"notifications/initialized"}',
+            '{"jsonrpc":"2.0","id":"srv-1","result":{"content":[]}}',           -- answer to a server request
+            '{"jsonrpc":"2.0","id":"srv-2","error":{"code":-1,"message":"no"}}',
+            '[{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"a"}},{"jsonrpc":"2.0","method":"notifications/x"}]',
+        }) do
+            assert.is_nil(request(c, { body = body }), body)
+        end
+        assert.equals(1, #buffered(c))   -- the one tools/call
+    end)
+
+    it("checks only POSTs on an MCP_SERVER product, and not on an excluded path", function()
+        assert.is_nil(request(conf(), { method = "GET", body = "" }))
+        assert.is_nil(request(conf(), { method = "DELETE", body = "" }))
+        assert.is_nil(request(conf(), { path = "/mcp/health", body = "ok" }))
+        -- An API product with mcp_enabled: a non-JSON-RPC body is an ordinary API call.
+        assert.is_nil(request(conf({ product_type = "API", mcp_enabled = true }), { body = "plain text" }))
+    end)
+
+    it("bills a POST whose body could not be read (over 1 MB) as one tools/call, and checks its quota", function()
+        local c = conf()
+        assert.is_nil(request(c, { body = nil }))
+        local evs = buffered(c)
+        assert.equals(1, #evs)
+        assert.equals("MCP_SERVER", evs[1].productType)
+        assert.equals("unknown", evs[1].toolName)
+        assert.equals(1, evs[1].quantity)
+        -- A request this plugin's access phase never saw (key-auth answered 401) is not billed this way.
+        mock_kong.ctx.shared = { aforo_jwt_claims = { signature_verified = true, customer_id = "cust_a" } }
+        local m = mock_kong.request.get_method
+        mock_kong.request.get_method = function() return "POST" end
+        ngx.var = { request_id = "kongreq-401" }
+        handler:log(c)
+        ngx.var = nil
+        mock_kong.request.get_method = m
+        assert.equals(1, #buffered(c))
+    end)
+end)

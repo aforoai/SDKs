@@ -343,7 +343,21 @@ return {
                         jwt_audience = {
                             type = "array",
                             elements = { type = "string" },
-                            description = "Accepted audiences. When set, a JWT's aud (string or array) must name one of them and a token without aud is refused (401 INVALID_AUDIENCE). Unset: aud is not checked. Aforo's issuer mints tokens without aud and binds them to the tenant (tenant_id must match).",
+                            description = "Accepted audiences. Required with jwt_validation_enabled since 2.8.4: without it JWTs are refused (500 AUDIENCE_NOT_CONFIGURED) unless jwt_audience_check_disabled is true. A JWT's aud (string or array) must name one of them (401 INVALID_AUDIENCE otherwise). Aforo's issuer writes https://api.aforo.ai unless organization-service's AFORO_OAUTH_TOKEN_AUDIENCE says otherwise.",
+                        },
+                    },
+                    {
+                        jwt_audience_check_disabled = {
+                            type = "boolean",
+                            default = false,
+                            description = "Skip the aud check when jwt_audience is not set (2.8.4). Off by default. With it on, a token minted for another service of the same tenant is accepted; tenant_id is still checked.",
+                        },
+                    },
+                    {
+                        jwt_audience_allow_missing = {
+                            type = "boolean",
+                            default = false,
+                            description = "Rollout switch (2.8.4): accept a JWT that has no aud claim at all, with a throttled warning. A token whose aud names something else is still refused. Leave false unless tokens minted before the issuer wrote aud are still in use.",
                         },
                     },
                     {
@@ -635,6 +649,24 @@ return {
                 if type(c.jwt_issuer) == "string" and c.jwt_issuer ~= "" then return true end
                 if c.jwt_issuer_check_disabled == true then return true end
                 return nil, "jwt_validation_enabled requires jwt_issuer (or jwt_issuer_check_disabled = true)"
+            end,
+        } },
+        -- JWT validation needs an audience too (2.8.4, G326), or an explicit
+        -- opt-out. A config stored before 2.8.4 still loads; the handler then
+        -- refuses JWTs with 500 AUDIENCE_NOT_CONFIGURED.
+        { custom_entity_check = {
+            field_sources = { "config" },
+            fn = function(entity)
+                local c = entity.config
+                if type(c) ~= "table" or c.jwt_validation_enabled ~= true then return true end
+                if c.jwt_audience_check_disabled == true then return true end
+                local list = c.jwt_audience
+                if type(list) == "table" then
+                    for _, a in ipairs(list) do
+                        if type(a) == "string" and a ~= "" then return true end
+                    end
+                end
+                return nil, "jwt_validation_enabled requires jwt_audience (or jwt_audience_check_disabled = true)"
             end,
         } },
         -- Without a URL the margin guard has nothing to ask; this used to be

@@ -396,7 +396,8 @@ local function reset()
 end
 
 local BASE = { aforo_endpoint = "http://ingest/v1/ingest/batch", api_key = "k", tenant_id = "tenant-B",
-               jwt_issuer = "https://auth.aforo.ai", exclude_status_codes = { 401, 403, 429 },
+               jwt_issuer = "https://auth.aforo.ai", jwt_audience = { "https://api.aforo.ai" },
+               exclude_status_codes = { 401, 403, 429 },
                default_metric = "api_calls", quantity_source = "1", flush_count = 50 }
 local function conf(extra)
     local c = {}
@@ -419,7 +420,8 @@ end
 
 -- Claims exactly as org-service's JwtTokenService mints them.
 local function aforo_claims(over)
-    local c = { sub = "cust-A1", iss = "https://auth.aforo.ai", exp = 1800000900, jti = "jti-1",
+    local c = { sub = "cust-A1", iss = "https://auth.aforo.ai", aud = "https://api.aforo.ai",
+                exp = 1800000900, jti = "jti-1",
                 tenant_id = "tenant-B", customer_id = "cust-A1",
                 key_id = "7d1c1f6e-0000-4000-8000-000000000001", client_id = "afr_abc",
                 scopes = "read", environment = "live" }
@@ -2099,28 +2101,97 @@ describe("2.8.0 hardening", function()
             return K.response._exit
         end
 
+        -- aforo_claims() carries aud, as organization-service's tokens do.
+        local function no_aud(over)
+            local c = aforo_claims(over)
+            c.aud = nil
+            return c
+        end
+        local ACME = { jwt_audience = { "https://api.acme.test" } }
+
         it("rejects a token without aud when jwt_audience is set", function()
-            local exit = run(aforo_claims(), { jwt_audience = { "https://api.acme.test" } })
+            local exit = run(no_aud(), ACME)
             assert.equals(401, exit.status)
+            assert.equals("INVALID_AUDIENCE", exit.body.error_description)
+            assert.is_nil(K.ctx.shared.aforo_jwt_claims)
+        end)
+
+        it("rejects a token whose aud is a JSON null", function()
+            local exit = run(aforo_claims({ aud = cjson.null }), ACME)
             assert.equals("INVALID_AUDIENCE", exit.body.error_description)
         end)
 
         it("rejects a token for another audience", function()
-            local exit = run(aforo_claims({ aud = "https://other.test" }),
-                { jwt_audience = { "https://api.acme.test" } })
+            local exit = run(aforo_claims({ aud = "https://other.test" }), ACME)
+            assert.equals(401, exit.status)
             assert.equals("INVALID_AUDIENCE", exit.body.error_description)
         end)
 
         it("accepts aud as a string or as an array containing a configured audience", function()
-            assert.is_nil(run(aforo_claims({ aud = "https://api.acme.test" }),
-                { jwt_audience = { "https://api.acme.test" } }))
+            assert.is_nil(run(aforo_claims({ aud = "https://api.acme.test" }), ACME))
             K.ctx.shared = {}
             assert.is_nil(run(aforo_claims({ aud = { "x", "https://api.acme.test" } }),
                 { jwt_audience = { "a", "https://api.acme.test" } }))
         end)
 
+        it("accepts the token organization-service mints against its default audience", function()
+            assert.is_nil(run(aforo_claims()))
+            assert.equals("cust-A1", K.ctx.shared.aforo_jwt_claims.customer_id)
+        end)
+
         it("rejects a non-string aud entry", function()
             local exit = run(aforo_claims({ aud = { 1, {} } }), { jwt_audience = { "1" } })
+            assert.equals("INVALID_AUDIENCE", exit.body.error_description)
+        end)
+
+        it("rejects an empty aud array and an empty aud string", function()
+            assert.equals("INVALID_AUDIENCE", run(aforo_claims({ aud = {} }), ACME).body.error_description)
+            K.response._exit = nil
+            assert.equals("INVALID_AUDIENCE", run(aforo_claims({ aud = "" }), ACME).body.error_description)
+        end)
+
+        it("jwt_audience_allow_missing accepts a token without aud, and warns", function()
+            assert.is_nil(run(no_aud(), { jwt_audience = { "https://api.acme.test" },
+                                          jwt_audience_allow_missing = true }))
+            assert.equals("cust-A1", K.ctx.shared.aforo_jwt_claims.customer_id)
+            local warned = false
+            for _, w in ipairs(warnings) do
+                if tostring(w):find("jwt_audience_allow_missing", 1, true) then warned = true end
+            end
+            assert.is_true(warned, "no warning for a token accepted without aud")
+        end)
+
+        it("jwt_audience_allow_missing still refuses a token for another audience", function()
+            local exit = run(aforo_claims({ aud = "https://other.test" }),
+                { jwt_audience = { "https://api.acme.test" }, jwt_audience_allow_missing = true })
+            assert.equals(401, exit.status)
+            assert.equals("INVALID_AUDIENCE", exit.body.error_description)
+            K.response._exit = nil
+            exit = run(aforo_claims({ aud = { "https://other.test" } }),
+                { jwt_audience = { "https://api.acme.test" }, jwt_audience_allow_missing = true })
+            assert.equals("INVALID_AUDIENCE", exit.body.error_description)
+        end)
+
+        it("refuses tokens when no audience is configured, unless the check is explicitly disabled", function()
+            for _, unset in ipairs({ cjson.null, {} }) do
+                K.response._exit = nil
+                K.ctx.shared = {}
+                local exit = run(aforo_claims(), { jwt_audience = unset })
+                assert.equals(500, exit.status)
+                assert.equals("AUDIENCE_NOT_CONFIGURED", exit.body.error_description)
+                assert.is_nil(K.ctx.shared.aforo_jwt_claims)
+            end
+
+            K.response._exit = nil
+            assert.is_nil(run(aforo_claims({ aud = "https://anything.test" }),
+                { jwt_audience = cjson.null, jwt_audience_check_disabled = true }))
+            K.ctx.shared = {}
+            assert.is_nil(run(no_aud(), { jwt_audience = cjson.null, jwt_audience_check_disabled = true }))
+        end)
+
+        it("jwt_audience_check_disabled does not switch off a configured jwt_audience", function()
+            local exit = run(aforo_claims({ aud = "https://other.test" }),
+                { jwt_audience = { "https://api.acme.test" }, jwt_audience_check_disabled = true })
             assert.equals("INVALID_AUDIENCE", exit.body.error_description)
         end)
 
@@ -2135,16 +2206,24 @@ describe("2.8.0 hardening", function()
                 { jwt_issuer = cjson.null, jwt_issuer_check_disabled = true }))
         end)
 
-        it("the schema refuses jwt_validation_enabled without an issuer", function()
+        -- The schema's custom entity check whose refusal names `field`.
+        local function entity_check_for(field)
             local saved = package.loaded["kong.db.schema.typedefs"]
             package.loaded["kong.db.schema.typedefs"] = { no_consumer = {}, protocols_http = {} }
             package.loaded["schema"] = nil
             local schema = require("schema")
             package.loaded["kong.db.schema.typedefs"] = saved
-            local fn
             for _, chk in ipairs(schema.entity_checks) do
-                if chk.custom_entity_check then fn = chk.custom_entity_check.fn end
+                local fn = chk.custom_entity_check and chk.custom_entity_check.fn
+                if fn then
+                    local ok, err = fn({ config = { jwt_validation_enabled = true } })
+                    if not ok and tostring(err):find(field, 1, true) then return fn, schema end
+                end
             end
+        end
+
+        it("the schema refuses jwt_validation_enabled without an issuer", function()
+            local fn = entity_check_for("jwt_issuer")
             assert.is_not_nil(fn, "no custom_entity_check for the issuer")
             local ok, err = fn({ config = { jwt_validation_enabled = true, jwt_issuer = ngx.null } })
             assert.is_falsy(ok)
@@ -2153,12 +2232,35 @@ describe("2.8.0 hardening", function()
             assert.is_true(fn({ config = { jwt_validation_enabled = true, jwt_issuer_check_disabled = true } }))
             assert.is_true(fn({ config = { jwt_validation_enabled = false } }))
         end)
+
+        it("the schema refuses jwt_validation_enabled without an audience", function()
+            local fn, schema = entity_check_for("jwt_audience")
+            assert.is_not_nil(fn, "no custom_entity_check for the audience")
+            for _, unset in ipairs({ ngx.null, {}, { "" } }) do
+                local ok, err = fn({ config = { jwt_validation_enabled = true, jwt_audience = unset } })
+                assert.is_falsy(ok)
+                assert.truthy(tostring(err):find("jwt_audience_check_disabled", 1, true))
+            end
+            local ok = fn({ config = { jwt_validation_enabled = true } })
+            assert.is_falsy(ok)
+            assert.is_true(fn({ config = { jwt_validation_enabled = true,
+                                           jwt_audience = { "https://api.aforo.ai" } } }))
+            assert.is_true(fn({ config = { jwt_validation_enabled = true,
+                                           jwt_audience_check_disabled = true } }))
+            assert.is_true(fn({ config = { jwt_validation_enabled = false } }))
+            assert.is_true(fn({ config = {} }))
+
+            -- No default audience: an operator has to choose it. Both switches default to off.
+            assert.is_nil(schema_field(schema, "jwt_audience").default)
+            assert.is_false(schema_field(schema, "jwt_audience_check_disabled").default)
+            assert.is_false(schema_field(schema, "jwt_audience_allow_missing").default)
+        end)
     end)
 
     -- ── G335: compound-metering is not packaged ────────────────────
     describe("package contents (G335)", function()
         it("ships only modules the plugin loads, and every listed file exists", function()
-            local f = assert(io.open("kong-plugin-aforo-metering-2.8.3-1.rockspec", "rb"))
+            local f = assert(io.open("kong-plugin-aforo-metering-2.8.5-1.rockspec", "rb"))
             local src = f:read("*all")
             f:close()
             assert.is_nil(src:find("compound%-metering%.lua"), "compound-metering is still packaged")

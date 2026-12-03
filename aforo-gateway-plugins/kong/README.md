@@ -2,7 +2,7 @@
 
 A Kong Gateway plugin that captures API usage events in Kong's `log` phase and batch-forwards them to Aforo for billing and analytics. Metering runs after the response is sent, so it adds no latency to the request path.
 
-**Version:** 2.8.3 · Apache-2.0 · [Changelog](CHANGELOG.md) · [User guide](USER_GUIDE.md)
+**Version:** 2.8.5 · Apache-2.0 · [Changelog](CHANGELOG.md) · [User guide](USER_GUIDE.md)
 
 ## Install
 
@@ -27,7 +27,7 @@ cd SDKs/aforo-gateway-plugins/kong
 luarocks install lua-resty-http
 
 # 3. Build + install the plugin from the rockspec in this folder
-luarocks make kong-plugin-aforo-metering-2.8.3-1.rockspec
+luarocks make kong-plugin-aforo-metering-2.8.5-1.rockspec
 ```
 
 Then tell Kong to load it and reserve the shared memory it uses. In `kong.conf`:
@@ -141,16 +141,20 @@ A header that is present but unusable (not valid text, or longer than Aforo acce
 
 In the `log` phase, after the last byte of the response has gone to the client — also for chunked and streamed responses — so metering never delays the call. A call is not recorded when:
 
-- this plugin refused it (JWT 401, rate-limit or margin-guard 429, pre-flight 429/503);
+- this plugin refused it (JWT 401, rate-limit or margin-guard 429, pre-flight 429/503, a malformed MCP body 400);
 - its status is in `exclude_status_codes` (default 401, 403, 429 — which also covers `key-auth` and `acl` refusals, which happen before this plugin runs; keep those codes in the list);
 - its path is in `exclude_paths`, or it is a CORS preflight;
 - it is an MCP message that is not a `tools/call` (see above).
+
+**MCP request bodies must be JSON-RPC 2.0 (2.8.5).** On an `MCP_SERVER` product a POST body that is not JSON-RPC 2.0 is refused with **400** and a JSON-RPC error, before the API is called and without billing: not JSON or empty is `-32700 Parse error`; JSON that is not one message or a non-empty array of messages, or a message without `"jsonrpc": "2.0"` or with a `method` that is not a string, is `-32600 Invalid Request`. A message is a request or notification, or a client's response to a server request (`id` with `result` or `error`). It runs after `key-auth`/`acl` and JWT validation, so a caller without a key still gets 401/403, and not on `exclude_paths`. Before 2.8.5 such a body reached the API unbilled, and a lenient MCP server could run a tool from it. A POST body over 1 MB is not read; it is billed as **one** `tools/call` with `toolName: unknown` (quota check included), as the MuleSoft policy does — before 2.8.5 it was not billed at all. Duplicate keys in a message are read last-wins, as Node, Python and Go MCP servers read them.
 
 Upstream errors are recorded, with the status as `executionStatus` (table below), the way Aforo treats failed executions: an `OUTCOME_BASED` rate plan prices each status by its weight, and a metric filter on Execution Status can leave failures out. To not record a status at all, add it to `exclude_status_codes`.
 
 ### Execution status
 
 Every event carries `executionStatus`, from the status the client received: 2xx/3xx `SUCCESS`, 408/504 `TIMEOUT`, 499 `CANCELLED`, 400/422 `VALIDATION_FAILED`, 401/403/429 `BLOCKED`, any other 4xx/5xx `ERROR`. `status_outcomes` overrides it per code, e.g. `{"404": "VALIDATION_FAILED"}`. The table is the same in every Aforo gateway plugin.
+
+**MCP tool calls (2.8.5).** An MCP tool reports its own failure inside an HTTP 200, so on a 2xx each `tools/call` takes its status from the upstream's JSON-RPC answer, as Aforo's MCP SDKs do: a JSON-RPC `error` with code `-32001` (request timeout) is `TIMEOUT`, any other `error` is `ERROR`, a `result` with `isError: true` is `ERROR`, any other `result` is `SUCCESS`. The answer is read as JSON or as an SSE stream (`text/event-stream`), up to 1 MB, and passed to the client unchanged; a batch gives each call its own status. A call whose answer is not seen keeps the HTTP status: a compressed (`Content-Encoding`) or larger answer, one that is neither JSON nor SSE, or a stream that closed before it.
 
 ## Rate limiting
 
@@ -190,7 +194,7 @@ Every option lives under `config.*`. `aforo_endpoint`, `api_key`, and `tenant_id
 | `product_type` | string | `API` | `productType` sent on every event (trimmed, upper-cased; unknown values passed through). See [Minimal config per product type](#minimal-config-per-product-type). MCP `tools/call` is always sent as `MCP_SERVER`; on an `MCP_SERVER` product only tool calls are metered. `AI_AGENT` takes `agentId` from `agent_id_header` / `agent_id` and `sessionId` from `session_id_header`. A request is `AGENTIC_API` only when this is set to it: a client's `traceparent` never changes the type (since 2.6.0). Events missing the fields their type requires are skipped and counted, not sent (one invalid event fails the whole batch). `GRPC_API` / `GRAPHQL_API` / `WEBSOCKET_API` come from detection (`grpc_enabled` etc.), not from this setting; `MQTT_BROKER` is not proxied by Kong. |
 | `default_metric` | string | `api_calls` | Metric used when nothing below matches. Must exist in your Aforo catalog. |
 | `metric_mappings` | array | — | Ordered `{path_pattern, method?, metric_name}` rules; first match wins. `path_pattern` is a Lua pattern (anchor with `^`). |
-| `mappings_url` | string | — | Aforo catalog gateway-mappings endpoint. When set, EXACT / PREFIX / CONTAINS rules are fetched in a background timer and cached; a failed refresh keeps the last table. Each worker decodes the cached table once, and again only when it changes (2.8.3). |
+| `mappings_url` | string | — | Aforo catalog gateway-mappings endpoint. When set, EXACT / PREFIX / CONTAINS rules are fetched in a background timer and cached; a failed refresh keeps the last table. Each worker decodes the cached table once, and again only when it changes (2.8.4). |
 | `mappings_refresh_seconds` | number | `300` | Refresh interval until the endpoint returns its own `cacheTtlSeconds`. |
 | `mappings_timeout_ms` | number | `3000` | Timeout of the background fetch. Never on the request path. |
 | `metric_header` | string | `X-Aforo-Metric` | Upstream **response** header that names the metric for one request. Empty disables. |
@@ -215,7 +219,9 @@ Every option lives under `config.*`. `aforo_endpoint`, `api_key`, and `tenant_id
 | `jwt_validation_enabled` | boolean | `false` | Verify an Aforo RS256 JWT in the access phase: signature against the key from `jwt_jwks_uri` (by `kid`) or `jwt_public_key`, then `exp`, `nbf`, `iss`, `tenant_id`, jti blocklist and client revocation. 401 on failure; a token whose `tenant_id` is not this plugin's `tenant_id` gets 401 `TENANT_MISMATCH`. 503 when the revocation check cannot reach Redis (see `jti_redis_fail_mode`). |
 | `jwt_issuer` | string | `https://auth.aforo.ai` | Expected `iss` claim. Required with `jwt_validation_enabled` since 2.8.0: without it JWTs get 500 `ISSUER_NOT_CONFIGURED` (and a new config is refused) unless `jwt_issuer_check_disabled = true`. |
 | `jwt_issuer_check_disabled` | boolean | `false` | Accept any issuer when `jwt_issuer` is not set. |
-| `jwt_audience` | array | — | Accepted audiences. When set, the token's `aud` (string or array) must name one of them; a token without `aud` gets 401 `INVALID_AUDIENCE`. Unset: `aud` is not checked (Aforo's issuer mints tokens without `aud` and binds them to the tenant instead). |
+| `jwt_audience` | array | — | Accepted audiences. **Required with `jwt_validation_enabled` since 2.8.4:** without it JWTs get 500 `AUDIENCE_NOT_CONFIGURED` (and a new config is refused) unless `jwt_audience_check_disabled = true`. The token's `aud` (string or array) must name one of them, compared exactly; otherwise 401 `INVALID_AUDIENCE`. Aforo's issuer writes `https://api.aforo.ai` unless organization-service's `AFORO_OAUTH_TOKEN_AUDIENCE` says otherwise. |
+| `jwt_audience_check_disabled` | boolean | `false` | 2.8.4. Skip the `aud` check when `jwt_audience` is not set. A token minted for another service of the same tenant is then accepted; `tenant_id` is still checked. Ignored when `jwt_audience` is set. |
+| `jwt_audience_allow_missing` | boolean | `false` | 2.8.4. Rollout switch: accept a token with no `aud` claim at all (throttled warning). A token whose `aud` names something else is still refused. |
 | `jwt_jwks_uri` | string | — | https URL of the issuer's JWKS (organization-service serves it at `/.well-known/jwks.json`). The key is chosen by the token's `kid`, so a key rotation needs no config change. An unknown `kid`, or a cached key that no longer verifies (the issuer replaced it under the same `kid`), refreshes the set at most every 30 s; while the JWKS cannot be fetched the last good set is used for up to 24 h. Used first when `jwt_public_key` is also set. |
 | `jwt_jwks_cache_ttl` | integer | `600` | Seconds a fetched JWKS is used before it is fetched again (30–86400). |
 | `jwt_public_key` | string | — | PEM RSA **public** key of the issuer. Needed when `jwt_jwks_uri` is not set; with both set it verifies tokens the JWKS has no key for. A private key is refused. Stored encrypted. |
@@ -248,7 +254,7 @@ Every option lives under `config.*`. `aforo_endpoint`, `api_key`, and `tenant_id
 | `preflight_quota_timeout_ms` | integer | `300` | Timeout for the check, in ms (it is on the request path, on a cache miss). 300 allows for Kong-to-Aforo over the internet. |
 | `preflight_quota_cache_ttl_ms` | integer | `1000` | How long an `ALLOW` or `WARN` is cached per tenant/customer/metric. A `DENY` is cached until its `Retry-After` (at most 60 s). `0` disables both. |
 | `preflight_quota_fail_open` | boolean | `true` | On error, timeout, non-200 or an open breaker: let the request through (`true`) or answer 503 (`false`). With `true`, customers known to be prepaid still get 503 unless `preflight_quota_prepaid_fail_closed` is `false`. |
-| `preflight_quota_prepaid_fail_closed` | boolean | `true` | 2.8.3. On error, timeout, non-200 or an open breaker, answer 503 to a customer the ingestor last reported as prepaid, even with `preflight_quota_fail_open=true`. `false` applies `preflight_quota_fail_open` to everyone, as before 2.8.3. See [Pre-flight quota check](#pre-flight-quota-check). |
+| `preflight_quota_prepaid_fail_closed` | boolean | `true` | 2.8.3. On error, timeout, non-200 or an open breaker, answer 503 to a customer the ingestor last reported as prepaid, even with `preflight_quota_fail_open=true`. `false` applies `preflight_quota_fail_open` to everyone, as before 2.8.4. See [Pre-flight quota check](#pre-flight-quota-check). |
 | `preflight_quota_breaker_threshold` | integer | `5` | Failures in a row that open the quota-check circuit breaker. `0` turns it off. |
 | `preflight_quota_breaker_cooldown_s` | integer | `10` | Seconds the breaker stays open before one request probes again. |
 | `exclude_paths` | array | `["/health","/ready","/metrics"]` | Paths skipped from metering. An entry matches that path and anything below it: `/health` skips `/health` and `/health/live`, not `/healthcare`. |
@@ -262,7 +268,7 @@ Every event needs a `customerId`. The plugin takes it from one of three sources,
 |---|---|---|
 | Kong consumers (key-auth, basic-auth, …) | nothing | the consumer's `custom_id`, else `username`, else `id` |
 | Kong's `jwt` plugin on the route, one issuer for all callers | `customer_id_jwt_claim: <claim>` | that claim of the token Kong verified. The consumer is not used: on a `jwt` route it is the issuer, shared by every caller. |
-| Aforo-issued JWTs and no Kong auth plugin | `jwt_validation_enabled: true` + `jwt_public_key` | the `customer_id` (else `sub`) claim of the token this plugin verified; the consumer when the token names none |
+| Aforo-issued JWTs and no Kong auth plugin | `jwt_validation_enabled: true` + `jwt_audience` + `jwt_public_key` (or `jwt_jwks_uri`) | the `customer_id` (else `sub`) claim of the token this plugin verified; the consumer when the token names none |
 
 When both JWT options are set, `customer_id_jwt_claim` decides. A claim is used only from a token whose signature was verified on this gateway. An id the ingestor would refuse (over 64 characters, counted as the ingestor counts them, or not valid text) is not metered and is counted as `invalid_field`.
 
@@ -293,5 +299,5 @@ Step-by-step from install to a verified event in Aforo: see [USER_GUIDE.md](USER
 - **JWT rate limiting needs pricing-service to publish policies by key id.** The plugin looks a JWT request's policy up under `ratelimit:policy:{tenantId}:keyid:{keyId}`. Until pricing-service writes that key next to `ratelimit:policy:{tenantId}:{keyHash}`, JWT requests find no policy and pass unlimited, as they did before 2.7.0.
 - **Revocation on a classic Redis Cluster needs a proxy.** The revocation lookup sends one `GET` per key (pipelined, one round trip), so ElastiCache Serverless and proxies that route each key to its shard work. The plugin does not follow `MOVED` redirects: pointed at one node of a classic cluster, it gets `MOVED` for keys on other shards, which fails closed (503) unless `jti_redis_fail_mode = open`. The key names (`jti:blocked:<jti>`, `jti:client:<id>`) are written by organization-service without a hash tag.
 - **Rate limiting on a classic Redis Cluster needs a proxy.** Every counter key of one check carries the hash tag `{tenant:scope}` (`ratelimit:count:{tenantId:scope}:{window}:{epochWindow}`, 2.8.1), so the one script's keys sit in one slot. That makes the check work on ElastiCache Serverless, on a proxy that routes each command to the shard that owns its keys, and on a single-shard or non-cluster Redis. The plugin does not follow `MOVED` redirects: pointed at one node of a multi-shard classic cluster, a policy lookup or counter script for keys on another shard gets `MOVED`, and the check fails open (logged at error level; HARD limits are not enforced). Before 2.8.1 the keys had no hash tag and every cluster refused the script with CROSSSLOT, which failed open the same way.
-- **Rate-limit, margin-guard and pre-flight quota enforcement need Redis / pricing-service / the ingestor reachable.** All fail open: a timeout or an unreachable dependency lets the request through rather than blocking it. The quota check is the exception for customers the ingestor reported as prepaid, who get 503 (2.8.3, `preflight_quota_prepaid_fail_closed`), and can be made fail-closed for everyone with `preflight_quota_fail_open=false`.
+- **Rate-limit, margin-guard and pre-flight quota enforcement need Redis / pricing-service / the ingestor reachable.** All fail open: a timeout or an unreachable dependency lets the request through rather than blocking it. The quota check is the exception for customers the ingestor reported as prepaid, who get 503 (2.8.4, `preflight_quota_prepaid_fail_closed`), and can be made fail-closed for everyone with `preflight_quota_fail_open=false`.
 - **Pre-flight quota cannot see a quantity from the response.** With `quantity_source = response_size` or `X-Aforo-Quantity`, each call is checked as 1 unit, so the last call before the limit can overshoot it by the rest of its quantity. See [Pre-flight quota check](#pre-flight-quota-check).

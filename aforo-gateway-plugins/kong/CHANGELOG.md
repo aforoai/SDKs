@@ -6,6 +6,48 @@ The Kong plugin has one version: the rockspec's. `handler.lua`'s `VERSION` const
 
 ## [Unreleased]
 
+## [2.8.5] — 2026-12-03
+
+### Fixed
+- **An MCP tool that fails inside an HTTP 200 is metered `ERROR`, not `SUCCESS`.** MCP tools report failure in the JSON-RPC answer (`isError: true`, or an `error` object) with status 200, and the plugin took `executionStatus` from the HTTP code only. A failed call was billed as a success, and `OUTCOME_BASED` weights or a SUCCESS-only metric filter could not leave it out. Found in the 2026-12-02 live Kong MCP test (an SMS tool refusing an invalid number). A new `body_filter` phase keeps the answer to a POST that carries a `tools/call` with an id (at most 1 MB; every chunk is passed through unchanged, so SSE still streams). On a 2xx each call gets the status Aforo's MCP SDKs send: error `-32001` → `TIMEOUT`, any other `error` → `ERROR`, `result.isError` → `ERROR`, otherwise `SUCCESS`. JSON and `text/event-stream` answers are read, a batch per call. A call whose answer is not seen keeps the HTTP status (compressed or over 1 MB, not JSON or SSE, a stream closed before the answer). Non-2xx answers are unchanged.
+- **A malformed MCP request is refused, not passed to the API unbilled.** On an `MCP_SERVER` product a POST body that is not JSON-RPC 2.0 gets 400 with a JSON-RPC error (`-32700` Parse error: not JSON or empty; `-32600` Invalid Request: not one message or a non-empty array, no `"jsonrpc": "2.0"`, a `method` that is not a string). It runs after key-auth/acl and JWT validation, and not on `exclude_paths`. Responses a client sends to server requests (`id` with `result`/`error`) are accepted. Same rule as MuleSoft 3.3.0.
+- **An MCP POST body over 1 MB bills as one `tools/call`** (`toolName: unknown`, quota check included), as MuleSoft does. It was not read, so not billed, and still reached the API: padding a tool call past 1 MB made it free.
+- The request's JSON-RPC body is parsed once per request and shared by the pre-flight check, the answer capture and the log phase (it was parsed twice).
+
+### Compatibility
+- No schema change and no new setting: a Konnect control plane with the 2.8.3 or 2.8.4 schema takes this handler as is.
+
+## [2.8.4] — 2026-12-01
+
+The token audience is required (G326, 11 Nov 2026 architecture re-check). **Breaking for a config with `jwt_validation_enabled = true` and no `jwt_audience`.** Configs without JWT validation are not affected.
+
+### Before you upgrade
+Set `jwt_audience` on every aforo-metering plugin that has `jwt_validation_enabled = true`, while still on 2.8.3 (2.8.0 and later already accept the field and check it):
+
+```yaml
+config:
+  jwt_validation_enabled: true
+  jwt_audience: [https://api.aforo.ai]
+```
+
+`https://api.aforo.ai` is what Aforo's issuer writes into every OAuth access token since organization-service #171 (merged 2026-11-13; setting `aforo.oauth.token.audience`, env `AFORO_OAUTH_TOKEN_AUDIENCE`). If your organization-service overrides it, use that value: decode a token from `POST /oauth/token` and read `aud`. Then send a request with a fresh token and check it is not answered 401 `INVALID_AUDIENCE`. Only then install 2.8.4.
+
+Without that step: a config already in the database loads, and every JWT is answered **500 `AUDIENCE_NOT_CONFIGURED`**. In DB-less mode Kong refuses the declarative file and does not start or reload.
+
+### Changed (breaking)
+- **`jwt_audience` is required with `jwt_validation_enabled`**, the way `jwt_issuer` has been since 2.8.0. Before, an unset `jwt_audience` skipped the `aud` check, because Aforo's issuer wrote no `aud`; tenant binding stopped a token being used on another tenant's gateway but not on another service of the same tenant. The schema now refuses a new or changed config with JWT validation on and no audience. A stored config still loads, and the handler refuses JWTs with 500 `AUDIENCE_NOT_CONFIGURED` and a throttled warning. There is no default value: the audience says which API the gateway fronts, so an operator has to choose it.
+
+### Added
+- `jwt_audience_check_disabled` (boolean, default `false`): skip the `aud` check when `jwt_audience` is not set. The explicit opt-out, like `jwt_issuer_check_disabled`. Ignored when `jwt_audience` is set.
+- `jwt_audience_allow_missing` (boolean, default `false`): accept a token that has no `aud` claim, with a warning at most every 300 s. For a rollout where tokens minted before the issuer wrote `aud` are still in use; Aforo's access tokens live 15 minutes, so Aforo-issued tokens do not need it. A token whose `aud` names something else is refused either way, and so is an empty `aud` (`""`, `[]`).
+- The schema gains those two fields. In hybrid mode or on Konnect, update the data planes to 2.8.4 before the control plane's copy of the schema, so no data plane is sent a field it does not know.
+
+### Unchanged
+- `aud` is a string or an array of strings and must equal one of `jwt_audience` exactly. A wrong or missing `aud` is still 401 `INVALID_AUDIENCE`.
+
+### Tests
+- 8 new specs: `aud` missing, JSON null, empty, wrong, string and array; the token organization-service mints against its default audience; `jwt_audience_allow_missing` (missing accepted with a warning, wrong still refused); no audience configured (500, for `null` and `[]`) and the opt-out; the opt-out does not switch off a configured audience; the schema check and the three defaults. The older JWT specs now configure an audience and sign tokens with `aud`. busted 391/391 on Lua 5.1 (as CI); every file parses on LuaJIT 2.1. Not run on a live gateway.
+
 ## [2.8.3] — 2026-11-25
 
 Fixes from the 11 Nov 2026 architecture re-check (G324, G334). Redeploy the plugin. One new setting, on by default.

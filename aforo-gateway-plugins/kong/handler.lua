@@ -381,7 +381,8 @@ end
 --      the token's kid, else conf.jwt_public_key (PEM, public key only)
 --   4. exp (required, numeric) and nbf (when present), with
 --      JWT_CLOCK_SKEW_SECONDS of leeway
---   5. iss (required unless jwt_issuer_check_disabled), aud when conf.jwt_audience is set
+--   5. iss (required unless jwt_issuer_check_disabled), aud against
+--      conf.jwt_audience (required unless jwt_audience_check_disabled; 2.8.4)
 --   6. tenant_id equals conf.tenant_id (Gowtham, 2026-10-12): org-service signs
 --      every tenant's tokens with one key, so a valid signature alone does not
 --      say which tenant the token is for
@@ -758,30 +759,59 @@ local function validate_jwt(token, conf)
         return { valid = false, reason = "INVALID_ISSUER" }
     end
 
-    -- 4b. Audience (2.8.0, G326). With jwt_audience set, the token's aud (a
-    -- string or an array of strings) must name one of them; a token without
-    -- aud is refused. Unset: aud is not checked -- Aforo's issuer
-    -- (organization-service) mints tokens without aud and binds them to the
-    -- tenant instead (step 5).
+    -- 4b. Audience. Required since 2.8.4 (G326): organization-service puts
+    -- aud on every OAuth access token (aforo.oauth.token.audience, default
+    -- https://api.aforo.ai), so a token minted for another service of the same
+    -- tenant can be told apart. The token's aud (a string or an array of
+    -- strings) must name one of jwt_audience.
+    --   * jwt_audience unset: JWTs are refused with 500 (the gateway is
+    --     misconfigured, not the caller) unless jwt_audience_check_disabled is
+    --     set on purpose. The schema refuses that combination for new configs;
+    --     a config stored before 2.8.4 still loads and lands here.
+    --   * a token with no aud claim is refused, unless
+    --     jwt_audience_allow_missing is true (rollout switch: tokens minted
+    --     before the issuer wrote aud live up to their exp). A token whose aud
+    --     names something else is refused either way.
     local audiences = conf.jwt_audience
     if type(audiences) == "table" and #audiences > 0 then
         local aud = raw.aud
-        local list = (type(aud) == "string" and { aud }) or (type(aud) == "table" and aud) or {}
-        local matched = false
-        for _, a in ipairs(list) do
-            if type(a) == "string" then
-                for _, want in ipairs(audiences) do
-                    if a == want then matched = true; break end
-                end
+        if aud == nil or aud == cjson.null then
+            if conf.jwt_audience_allow_missing ~= true then
+                warn_throttled("jwt_audience_missing", 60,
+                    "[aforo-metering] JWT rejected: the token has no aud claim and jwt_audience is set. ",
+                    "Tokens from organization-service carry aud; set jwt_audience_allow_missing = true only ",
+                    "while older tokens expire. Repeats suppressed for 60s.")
+                return { valid = false, reason = "INVALID_AUDIENCE" }
             end
-            if matched then break end
+            warn_throttled("jwt_audience_allow_missing", 300,
+                "[aforo-metering] JWT without an aud claim accepted because jwt_audience_allow_missing ",
+                "is true. Set it back to false once tokens minted before the issuer wrote aud have ",
+                "expired. Repeats suppressed for 300s.")
+        else
+            local list = (type(aud) == "string" and { aud }) or (type(aud) == "table" and aud) or {}
+            local matched = false
+            for _, a in ipairs(list) do
+                if type(a) == "string" then
+                    for _, want in ipairs(audiences) do
+                        if a == want then matched = true; break end
+                    end
+                end
+                if matched then break end
+            end
+            if not matched then
+                warn_throttled("jwt_audience", 60,
+                    "[aforo-metering] JWT rejected: aud does not name any of jwt_audience. ",
+                    "Repeats suppressed for 60s.")
+                return { valid = false, reason = "INVALID_AUDIENCE" }
+            end
         end
-        if not matched then
-            warn_throttled("jwt_audience", 60,
-                "[aforo-metering] JWT rejected: aud does not name any of jwt_audience. ",
-                "Repeats suppressed for 60s.")
-            return { valid = false, reason = "INVALID_AUDIENCE" }
-        end
+    elseif conf.jwt_audience_check_disabled ~= true then
+        warn_throttled("jwt_no_audience", 60,
+            "[aforo-metering] jwt_validation_enabled is set but jwt_audience is not: JWTs are ",
+            "refused with 500 AUDIENCE_NOT_CONFIGURED. Set jwt_audience to the audience your issuer ",
+            "writes (Aforo: https://api.aforo.ai), or set jwt_audience_check_disabled = true to skip ",
+            "the check. Repeats suppressed for 60s.")
+        return { valid = false, reason = "AUDIENCE_NOT_CONFIGURED", status = 500 }
     end
 
     -- 5. Tenant binding (Gowtham, 2026-10-12). Without it a token minted for
@@ -833,7 +863,7 @@ end
 
 local AforoMeteringHandler = {
     PRIORITY = 5,    -- Run after most other plugins
-    VERSION  = "2.8.3",
+    VERSION  = "2.8.5",
 }
 
 -- The event buffer and its delivery to the ingestor live in event-buffer.lua.
@@ -1908,6 +1938,9 @@ local function parse_jsonrpc(raw_body)
                 calls[#calls + 1] = {
                     -- Kept, escaped and capped, whatever the client sent: see escaped_string.
                     tool_name = escaped_string(params.name, 64) or "unknown",
+                    -- Matches the call to its answer (see tool_call_outcomes). A
+                    -- call without one is a notification: nothing answers it.
+                    id = (type(msg.id) == "string" or type(msg.id) == "number") and msg.id or nil,
                 }
             end
         end
@@ -1936,6 +1969,160 @@ local function billable(conf, product_type, jsonrpc)
         plain = true
     end
     return tools, plain
+end
+
+-- Why an MCP_SERVER POST body is not JSON-RPC 2.0: a JSON-RPC error code and
+-- message, or nil when it is (2.8.5). A message is a request or notification
+-- ("method" a string) or a response to a server request (an id and a result
+-- or error); a batch is a non-empty array of them. Every message needs
+-- "jsonrpc": "2.0".
+local function jsonrpc_message_ok(msg)
+    if type(msg) ~= "table" or msg.jsonrpc ~= "2.0" then return false end
+    if msg.method ~= nil then return type(msg.method) == "string" end
+    return msg.id ~= nil and (msg.result ~= nil or msg.error ~= nil)
+end
+
+local function jsonrpc_problem(raw)
+    if type(raw) ~= "string" or raw == "" then return -32700, "Parse error" end
+    local parsed = cjson.decode(raw)
+    if parsed == nil then return -32700, "Parse error" end
+    if type(parsed) ~= "table" then return -32600, "Invalid Request" end
+    if #parsed > 0 then
+        for _, msg in ipairs(parsed) do
+            if not jsonrpc_message_ok(msg) then return -32600, "Invalid Request" end
+        end
+        return nil
+    end
+    if jsonrpc_message_ok(parsed) then return nil end
+    return -32600, "Invalid Request"
+end
+
+-- The request's JSON-RPC messages, parsed once per request: the access phase
+-- (pre-flight check, answer capture) and the log phase share the result.
+local function request_jsonrpc(conf, product_type, method)
+    if not (mcp_on(conf, product_type) and method == "POST") then return nil end
+    local ctx = kong.ctx.shared
+    local raw = ctx.aforo_raw_body
+    -- An MCP_SERVER POST whose body the access phase could not read (over
+    -- MCP_MAX_BODY_BYTES) may be a tools/call: it bills as one, with tool
+    -- "unknown" and the quota check, as the MuleSoft policy does (2.8.5).
+    -- It used to bill nothing and still reach the API, so padding a call
+    -- past 1 MB made it free.
+    if raw == nil and ctx.aforo_body_unread and product_type == "MCP_SERVER" then
+        return { calls = { { tool_name = "unknown" } }, other = 0, unread = true }
+    end
+    -- Tied to the body it was parsed from, so a context reused for another
+    -- body is parsed again.
+    if ctx.aforo_jsonrpc_parsed and ctx.aforo_jsonrpc_body == raw then return ctx.aforo_jsonrpc end
+    local parsed = parse_jsonrpc(raw)
+    ctx.aforo_jsonrpc, ctx.aforo_jsonrpc_parsed, ctx.aforo_jsonrpc_body = parsed, true, raw
+    return parsed
+end
+
+-- ────────────────────────────────────────────────────────────
+-- MCP tool-call outcome, from the upstream's JSON-RPC answer (2.8.5)
+-- ────────────────────────────────────────────────────────────
+-- An MCP tool reports its own failure inside an HTTP 200: a JSON-RPC
+-- `error`, or a `result` with `isError: true` (an unknown SMS number, a
+-- failed lookup). The status used to come from the HTTP code only, so such
+-- a call was metered SUCCESS, and OUTCOME_BASED weights and SUCCESS-only
+-- metric filters could not leave it out. The body filter now keeps the
+-- answer to a POST that carries a tools/call with an id (at most
+-- MCP_MAX_BODY_BYTES, passed through unchanged), and each call gets the
+-- status Aforo's MCP SDKs send (mcp-proxy ToolCallTracker.defaultToolStatus):
+--   JSON-RPC error -32001 (request timeout) -> TIMEOUT
+--   any other JSON-RPC error                -> ERROR
+--   result.isError == true                  -> ERROR
+--   any other result                        -> SUCCESS
+-- Only on a 2xx: any other HTTP status keeps its own outcome. A call whose
+-- answer was not seen keeps the HTTP outcome too: a compressed or larger
+-- answer, one that is neither JSON nor an SSE stream, or an SSE stream that
+-- closed before it (the client can resume it on another request).
+local MCP_REQUEST_TIMEOUT = -32001
+
+-- An id's key in the outcome table: the string "1" and the number 1 are
+-- different JSON-RPC ids.
+local function jsonrpc_id_key(id)
+    return type(id) .. ":" .. tostring(id)
+end
+
+-- One JSON value or batch as a list of messages.
+local function as_messages(parsed, out)
+    if type(parsed) ~= "table" then return out end
+    if parsed.jsonrpc ~= nil or parsed.id ~= nil then
+        out[#out + 1] = parsed
+    else
+        for _, m in ipairs(parsed) do out[#out + 1] = m end
+    end
+    return out
+end
+
+-- The JSON-RPC messages of a text/event-stream body: each event's data
+-- lines, joined with newlines, are one JSON value.
+local function sse_messages(body)
+    local out, data = {}, nil
+    local function flush()
+        if data then
+            as_messages(cjson.decode(table.concat(data, "\n")), out)
+            data = nil
+        end
+    end
+    for line in string.gmatch(body .. "\n", "([^\n]*)\n") do
+        if string.sub(line, -1) == "\r" then line = string.sub(line, 1, -2) end
+        if line == "" then
+            flush()
+        elseif string.sub(line, 1, 5) == "data:" then
+            local v = string.sub(line, 6)
+            if string.sub(v, 1, 1) == " " then v = string.sub(v, 2) end
+            data = data or {}
+            data[#data + 1] = v
+        end
+    end
+    flush()
+    return out
+end
+
+-- id key -> outcome for every answer in the kept body; nil when no answer
+-- was kept or it cannot be read.
+local function tool_call_outcomes()
+    local answer = kong.ctx.shared.aforo_mcp_answer
+    if type(answer) ~= "table" or answer.dropped or type(answer.parts) ~= "table"
+       or #answer.parts == 0 then
+        return nil
+    end
+    local body = table.concat(answer.parts)
+    local ct = kong.response.get_header("Content-Type")
+    if type(ct) == "table" then ct = ct[1] end
+    ct = type(ct) == "string" and string.lower(ct) or ""
+    local messages
+    if string.find(ct, "text/event-stream", 1, true) then
+        messages = sse_messages(body)
+    else
+        messages = as_messages(cjson.decode(body), {})
+    end
+    local out = {}
+    for _, msg in ipairs(messages) do
+        if type(msg) == "table" and (type(msg.id) == "string" or type(msg.id) == "number") then
+            local key = jsonrpc_id_key(msg.id)
+            if type(msg.error) == "table" then
+                out[key] = tonumber(msg.error.code) == MCP_REQUEST_TIMEOUT and "TIMEOUT" or "ERROR"
+            elseif type(msg.result) == "table" and msg.result.isError == true then
+                out[key] = "ERROR"
+            elseif msg.result ~= nil then
+                out[key] = "SUCCESS"
+            end
+        end
+    end
+    return out
+end
+
+-- True when a call in the request will be answered: worth keeping the answer.
+local function has_answered_call(jsonrpc)
+    if not jsonrpc then return false end
+    for _, call in ipairs(jsonrpc.calls) do
+        if call.id ~= nil then return true end
+    end
+    return false
 end
 
 -- The schema's default_metric. On an MCP_SERVER product a default_metric
@@ -2076,10 +2263,7 @@ local function preflight_metrics(conf, product_type, consumer)
         return {}
     end
 
-    local jsonrpc
-    if mcp_on(conf, product_type) and method == "POST" then
-        jsonrpc = parse_jsonrpc(kong.ctx.shared.aforo_raw_body)
-    end
+    local jsonrpc = request_jsonrpc(conf, product_type, method)
     local tools, plain = billable(conf, product_type, jsonrpc)
 
     local service, route = kong.router.get_service(), kong.router.get_route()
@@ -2141,6 +2325,13 @@ function AforoMeteringHandler:access(conf)
             body = read_body_file()
         end
         kong.ctx.shared.aforo_raw_body = body
+        -- nil: over MCP_MAX_BODY_BYTES (get_raw_body gives "" for no body).
+        kong.ctx.shared.aforo_body_unread = body == nil or nil
+        -- An MCP tool call: keep the upstream's answer for its outcome (see
+        -- tool_call_outcomes). Only for a POST whose tools/call has an id.
+        kong.ctx.shared.aforo_mcp_answer =
+            has_answered_call(request_jsonrpc(conf, product_type, kong.request.get_method()))
+            and { parts = {}, size = 0 } or nil
     end
 
     -- ── JWT Validation (runs first — all subsequent checks depend on validated identity) ──
@@ -2190,6 +2381,24 @@ function AforoMeteringHandler:access(conf)
         kong.service.request.set_header("X-Scopes",      result.scopes)
         if result.environment then
             kong.service.request.set_header("X-Environment", result.environment)
+        end
+    end
+
+    -- MCP_SERVER: a POST body that is not JSON-RPC 2.0 is refused with 400 and
+    -- a JSON-RPC error, before the API is called and without billing (2.8.5,
+    -- as MuleSoft 3.3.0). It used to reach the API unbilled, and a lenient
+    -- MCP server could run a tool from it. Runs after the caller's key or JWT
+    -- has been checked (key-auth and acl run before this plugin), so a caller
+    -- without one still gets 401/403. An unread body (over 1 MB) is billed
+    -- as a tool call instead; an excluded path is not checked.
+    if product_type == "MCP_SERVER" and kong.request.get_method() == "POST"
+       and not kong.ctx.shared.aforo_body_unread
+       and not should_exclude_path(kong.request.get_path(), conf.exclude_paths) then
+        local code, message = jsonrpc_problem(kong.ctx.shared.aforo_raw_body)
+        if code then
+            return kong.response.exit(400, {
+                jsonrpc = "2.0", id = cjson.null, error = { code = code, message = message },
+            })
         end
     end
 
@@ -2248,6 +2457,32 @@ end
 -- ────────────────────────────────────────────────────────────
 -- Log phase handler (runs after response is sent to client)
 -- ────────────────────────────────────────────────────────────
+
+-- ────────────────────────────────────────────────────────────
+-- body_filter: keep an MCP tool call's answer (2.8.5). Reads each chunk,
+-- never changes or holds it, so a streamed (SSE) answer still streams.
+-- ────────────────────────────────────────────────────────────
+function AforoMeteringHandler:body_filter(conf)
+    local answer = kong.ctx.shared.aforo_mcp_answer
+    if type(answer) ~= "table" or answer.dropped then return end
+    local chunk = ngx.arg and ngx.arg[1]
+    if type(chunk) ~= "string" or chunk == "" then return end
+    if answer.size == 0 then
+        -- A compressed answer cannot be read here.
+        local enc = kong.response.get_header("Content-Encoding")
+        if type(enc) == "table" then enc = enc[1] end
+        if type(enc) == "string" and enc ~= "" and string.lower(enc) ~= "identity" then
+            answer.dropped, answer.parts = "encoded", nil
+            return
+        end
+    end
+    if answer.size + #chunk > MCP_MAX_BODY_BYTES then
+        answer.dropped, answer.parts = "too_large", nil
+        return
+    end
+    answer.parts[#answer.parts + 1] = chunk
+    answer.size = answer.size + #chunk
+end
 
 function AforoMeteringHandler:log(conf)
     -- Refused by this plugin's access phase, or that phase failed: never
@@ -2323,10 +2558,7 @@ function AforoMeteringHandler:log(conf)
     end
 
     -- MCP: JSON-RPC on an mcp_enabled route or an MCP_SERVER product.
-    local jsonrpc = nil
-    if mcp_on(conf, product_type) and method == "POST" then
-        jsonrpc = parse_jsonrpc(raw_body)
-    end
+    local jsonrpc = request_jsonrpc(conf, product_type, method)
 
     -- Nothing billable: an MCP protocol message that is not a tool call
     -- (initialize, tools/list, ping, notifications/*) without
@@ -2382,6 +2614,9 @@ function AforoMeteringHandler:log(conf)
             if not bad then session_id, bad = mcp_session_id(conf) end
         end
         if bad then return skip_unusable(bad) end
+        -- How each call ended, from the upstream's answer; only on a 2xx.
+        local outcomes = type(status) == "number" and status >= 200 and status < 300
+            and tool_call_outcomes() or nil
         for i, call in ipairs(jsonrpc.calls) do
             local event = { productType = product_type, customerId = customer_id }
             if product_type ~= "AI_AGENT" then event.productType = "MCP_SERVER" end
@@ -2394,6 +2629,9 @@ function AforoMeteringHandler:log(conf)
             event.agentId        = agent_id
             event.sessionId      = session_id
             event.executionDurationMs = response_ms
+            -- nil: the HTTP status decides, in meter_event.
+            event.executionStatus = outcomes and call.id ~= nil
+                and outcomes[jsonrpc_id_key(call.id)] or nil
             events[i] = event
         end
     end
@@ -2666,6 +2904,9 @@ AforoMeteringHandler._conf_ttl = event_buffer.CONF_TTL
 AforoMeteringHandler._max_event_age = event_buffer.MAX_EVENT_AGE_SECONDS
 AforoMeteringHandler._mappings_key = mappings_key
 AforoMeteringHandler._outcome_from_status = outcome_from_status
+AforoMeteringHandler._sse_messages = sse_messages
+AforoMeteringHandler._jsonrpc_problem = jsonrpc_problem
+AforoMeteringHandler._tool_call_outcomes = tool_call_outcomes
 AforoMeteringHandler._validate_jwt = validate_jwt
 AforoMeteringHandler._iso8601_utc = iso8601_utc
 AforoMeteringHandler._gateway_request_id = kong_request_id
