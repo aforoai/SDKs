@@ -1,4 +1,4 @@
-# Aforo Usage Metering — policy definition (Mule 4 custom policy, 3.2.0).
+# Aforo Usage Metering — policy definition (Mule 4 custom policy, 3.3.0).
 #
 # API Manager renders the configuration form from this file, and Aforo's
 # deploy (organization-service) writes these properties on every API
@@ -132,7 +132,7 @@ configuration:
     allowMultiple: false
   - propertyName: agent-id
     name: Agent ID
-    description: AI_AGENT only. The agentId when the upstream sends no X-Aforo-Agent-Id response header. Leave empty to use the Aforo product id.
+    description: AI_AGENT only. The agentId when the upstream sends no X-Aforo-Agent-Id response header and the key is not an agent credential (an agent credential bills as its own agent). Leave empty to use the Aforo product id.
     type: string
     optional: true
     sensitive: false

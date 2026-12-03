@@ -730,6 +730,126 @@
       }
     },
     {
+      "name": "AI_AGENT: an agent credential bills as its own agent (the key's agentId), before agent-id",
+      "expect": {
+        "events.#length": 1,
+        "events.0.agentId": "6b0d8f5e-2c1a-4e3b-9f7d-1a2b3c4d5e6f",
+        "events.0.customerId": "cust-1"
+      },
+      "vars": {
+        "aforoReq": {
+          "plan": {
+            "productType": "AI_AGENT"
+          }
+        },
+        "aforoCfg": {
+          "agentId": "cfg-agent"
+        },
+        "aforoAccess": {
+          "identity": {
+            "customerId": "cust-1",
+            "agentId": "6b0d8f5e-2c1a-4e3b-9f7d-1a2b3c4d5e6f",
+            "keyId": "key-1",
+            "subscriptionId": "sub-1"
+          }
+        }
+      }
+    },
+    {
+      "name": "AI_AGENT: a second agent of the same customer bills as itself",
+      "expect": {
+        "events.0.agentId": "9c1e7a4d-3b2f-4a5c-8d6e-7f8091a2b3c4",
+        "events.0.customerId": "cust-1"
+      },
+      "vars": {
+        "aforoReq": {
+          "plan": {
+            "productType": "AI_AGENT"
+          }
+        },
+        "aforoAccess": {
+          "identity": {
+            "customerId": "cust-1",
+            "agentId": "9c1e7a4d-3b2f-4a5c-8d6e-7f8091a2b3c4",
+            "keyId": "key-1",
+            "subscriptionId": "sub-1"
+          }
+        }
+      }
+    },
+    {
+      "name": "AI_AGENT: the upstream X-Aforo-Agent-Id still wins over the key's agent",
+      "expect": {
+        "events.0.agentId": "agent-a"
+      },
+      "vars": {
+        "aforoReq": {
+          "plan": {
+            "productType": "AI_AGENT"
+          }
+        },
+        "aforoAccess": {
+          "identity": {
+            "customerId": "cust-1",
+            "agentId": "6b0d8f5e-2c1a-4e3b-9f7d-1a2b3c4d5e6f",
+            "keyId": "key-1",
+            "subscriptionId": "sub-1"
+          }
+        }
+      },
+      "attributes": {
+        "headers": {
+          "X-Aforo-Agent-Id": "agent-a"
+        }
+      }
+    },
+    {
+      "name": "AI_AGENT: an sk_live_ key (no agentId) falls back to agent-id, then the product id",
+      "expect": {
+        "events.0.agentId": "prod-7"
+      },
+      "vars": {
+        "aforoReq": {
+          "plan": {
+            "productType": "AI_AGENT"
+          }
+        },
+        "aforoAccess": {
+          "identity": {
+            "customerId": "cust-1",
+            "agentId": null,
+            "keyId": "key-1",
+            "subscriptionId": "sub-1"
+          }
+        }
+      }
+    },
+    {
+      "name": "AI_AGENT: an unusable agentId on the identity is not used",
+      "expect": {
+        "events.#length": 1,
+        "events.0.agentId": "cfg-agent"
+      },
+      "vars": {
+        "aforoReq": {
+          "plan": {
+            "productType": "AI_AGENT"
+          }
+        },
+        "aforoCfg": {
+          "agentId": "cfg-agent"
+        },
+        "aforoAccess": {
+          "identity": {
+            "customerId": "cust-1",
+            "agentId": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "keyId": "key-1",
+            "subscriptionId": "sub-1"
+          }
+        }
+      }
+    },
+    {
       "name": "MCP: one event per tools/call; agent = the customer; session = upstream Mcp-Session-Id",
       "expect": {
         "events.#length": 2,
@@ -1038,6 +1158,134 @@
         "aforoAccess": {
           "identity": {
             "customerId": "cccccccccccccccccccccccccccccccccccccccc"
+          }
+        }
+      }
+    },
+    {
+      "name": "MCP: an agent credential bills each tool call to its own agent, not the customer",
+      "expect": {
+        "events.#length": 2,
+        "events.0.agentId": "6b0d8f5e-2c1a-4e3b-9f7d-1a2b3c4d5e6f",
+        "events.1.agentId": "6b0d8f5e-2c1a-4e3b-9f7d-1a2b3c4d5e6f",
+        "events.0.customerId": "cust-1"
+      },
+      "vars": {
+        "aforoReq": {
+          "plan": {
+            "productType": "MCP_SERVER",
+            "tools": true,
+            "plain": false,
+            "calls": [
+              {
+                "toolName": "get_weather",
+                "id": 1
+              },
+              {
+                "toolName": "search",
+                "id": "b"
+              }
+            ],
+            "otherMessages": 1,
+            "metric": "api_calls",
+            "toolMetric": "mcp_server.tool_invocations",
+            "quotaMetric": "mcp_server.tool_invocations"
+          },
+          "method": "POST",
+          "path": "/mcp"
+        },
+        "aforoAccess": {
+          "identity": {
+            "customerId": "cust-1",
+            "agentId": "6b0d8f5e-2c1a-4e3b-9f7d-1a2b3c4d5e6f",
+            "keyId": "key-1",
+            "subscriptionId": "sub-1"
+          }
+        }
+      }
+    },
+    {
+      "name": "MCP: the upstream X-Aforo-Agent-Id still wins over the key's agent",
+      "expect": {
+        "events.0.agentId": "agent-up",
+        "events.1.agentId": "agent-up"
+      },
+      "vars": {
+        "aforoReq": {
+          "plan": {
+            "productType": "MCP_SERVER",
+            "tools": true,
+            "plain": false,
+            "calls": [
+              {
+                "toolName": "get_weather",
+                "id": 1
+              },
+              {
+                "toolName": "search",
+                "id": "b"
+              }
+            ],
+            "otherMessages": 1,
+            "metric": "api_calls",
+            "toolMetric": "mcp_server.tool_invocations",
+            "quotaMetric": "mcp_server.tool_invocations"
+          },
+          "method": "POST",
+          "path": "/mcp"
+        },
+        "aforoAccess": {
+          "identity": {
+            "customerId": "cust-1",
+            "agentId": "6b0d8f5e-2c1a-4e3b-9f7d-1a2b3c4d5e6f",
+            "keyId": "key-1",
+            "subscriptionId": "sub-1"
+          }
+        }
+      },
+      "attributes": {
+        "headers": {
+          "X-Aforo-Agent-Id": "agent-up"
+        }
+      }
+    },
+    {
+      "name": "MCP: a customer id longer than 36 is fine when the key names its agent",
+      "expect": {
+        "events.#length": 2,
+        "events.0.agentId": "6b0d8f5e-2c1a-4e3b-9f7d-1a2b3c4d5e6f",
+        "events.0.customerId": "cccccccccccccccccccccccccccccccccccccccc"
+      },
+      "vars": {
+        "aforoReq": {
+          "plan": {
+            "productType": "MCP_SERVER",
+            "tools": true,
+            "plain": false,
+            "calls": [
+              {
+                "toolName": "get_weather",
+                "id": 1
+              },
+              {
+                "toolName": "search",
+                "id": "b"
+              }
+            ],
+            "otherMessages": 1,
+            "metric": "api_calls",
+            "toolMetric": "mcp_server.tool_invocations",
+            "quotaMetric": "mcp_server.tool_invocations"
+          },
+          "method": "POST",
+          "path": "/mcp"
+        },
+        "aforoAccess": {
+          "identity": {
+            "customerId": "cccccccccccccccccccccccccccccccccccccccc",
+            "agentId": "6b0d8f5e-2c1a-4e3b-9f7d-1a2b3c4d5e6f",
+            "keyId": "key-1",
+            "subscriptionId": "sub-1"
           }
         }
       }

@@ -71,6 +71,7 @@
           "plain": true,
           "calls": [],
           "otherMessages": 0,
+          "malformed": null,
           "metric": "api_calls",
           "toolMetric": null,
           "quotaMetric": "api_calls"
@@ -332,6 +333,7 @@
             }
           ],
           "otherMessages": 0,
+          "malformed": null,
           "metric": "api_calls",
           "toolMetric": "mcp_server.tool_invocations",
           "quotaMetric": "mcp_server.tool_invocations"
@@ -366,13 +368,14 @@
             "id": 3
           }
         ],
-        "plan.otherMessages": 2
+        "plan.otherMessages": 2,
+        "plan.malformed": null
       },
       "vars": {
         "aforoCfg": {
           "productType": "MCP_SERVER"
         },
-        "aforoRequestText": "[{\"jsonrpc\": \"2.0\", \"id\": \"x1\", \"method\": \"tools/call\", \"params\": {\"name\": \"a\"}}, {\"jsonrpc\": \"2.0\", \"method\": \"notifications/initialized\"}, {\"jsonrpc\": \"2.0\", \"id\": 2, \"method\": \"tools/list\"}, {\"jsonrpc\": \"2.0\", \"method\": \"tools/call\", \"params\": {\"name\": \"b\"}}, {\"jsonrpc\": \"2.0\", \"id\": 3, \"method\": \"tools/call\", \"params\": {\"name\": 7}}, {\"jsonrpc\": \"1.0\", \"id\": 9, \"method\": \"tools/call\", \"params\": {\"name\": \"old\"}}, \"junk\"]"
+        "aforoRequestText": "[{\"jsonrpc\": \"2.0\", \"id\": \"x1\", \"method\": \"tools/call\", \"params\": {\"name\": \"a\"}}, {\"jsonrpc\": \"2.0\", \"method\": \"notifications/initialized\"}, {\"jsonrpc\": \"2.0\", \"id\": 2, \"method\": \"tools/list\"}, {\"jsonrpc\": \"2.0\", \"method\": \"tools/call\", \"params\": {\"name\": \"b\"}}, {\"jsonrpc\": \"2.0\", \"id\": 3, \"method\": \"tools/call\", \"params\": {\"name\": 7}}]"
       },
       "attributes": {
         "method": "POST",
@@ -386,7 +389,8 @@
         "plan.plain": false,
         "plan.calls": [],
         "plan.otherMessages": 1,
-        "plan.quotaMetric": null
+        "plan.quotaMetric": null,
+        "plan.malformed": null
       },
       "vars": {
         "aforoCfg": {
@@ -406,7 +410,8 @@
         "plan.plain": false,
         "plan.calls": [],
         "plan.otherMessages": 1,
-        "plan.quotaMetric": null
+        "plan.quotaMetric": null,
+        "plan.malformed": null
       },
       "vars": {
         "aforoCfg": {
@@ -426,7 +431,8 @@
         "plan.plain": false,
         "plan.calls": [],
         "plan.otherMessages": 1,
-        "plan.quotaMetric": null
+        "plan.quotaMetric": null,
+        "plan.malformed": null
       },
       "vars": {
         "aforoCfg": {
@@ -440,11 +446,16 @@
       }
     },
     {
-      "name": "MCP: a body that is not JSON-RPC bills nothing",
+      "name": "MCP: a body that is not JSON is malformed (-32700): refused, nothing billed, no quota check",
       "expect": {
         "plan.tools": false,
         "plan.plain": false,
-        "plan.quotaMetric": null
+        "plan.calls": [],
+        "plan.quotaMetric": null,
+        "plan.malformed": {
+          "code": -32700,
+          "message": "Parse error"
+        }
       },
       "vars": {
         "aforoCfg": {
@@ -471,6 +482,7 @@
             }
           ],
           "otherMessages": 0,
+          "malformed": null,
           "metric": "api_calls",
           "toolMetric": "mcp_server.tool_invocations",
           "quotaMetric": "mcp_server.tool_invocations"
@@ -526,12 +538,16 @@
       }
     },
     {
-      "name": "MCP: an empty body that was read bills nothing",
+      "name": "MCP: an empty body that was read is malformed (-32700)",
       "expect": {
         "plan.tools": false,
         "plan.plain": false,
         "plan.calls": [],
-        "plan.quotaMetric": null
+        "plan.quotaMetric": null,
+        "plan.malformed": {
+          "code": -32700,
+          "message": "Parse error"
+        }
       },
       "vars": {
         "aforoCfg": {
@@ -545,11 +561,513 @@
       }
     },
     {
+      "name": "MCP: a tools/call without jsonrpc is malformed (-32600): a lenient server would run it unbilled",
+      "expect": {
+        "plan.malformed": {
+          "code": -32600,
+          "message": "Invalid Request"
+        },
+        "plan.tools": false,
+        "plan.calls": [],
+        "plan.otherMessages": 0,
+        "plan.quotaMetric": null
+      },
+      "vars": {
+        "aforoCfg": {
+          "productType": "MCP_SERVER"
+        },
+        "aforoRequestText": "{\"id\": 1, \"method\": \"tools/call\", \"params\": {\"name\": \"t\"}}"
+      },
+      "attributes": {
+        "method": "POST",
+        "requestPath": "/mcp"
+      }
+    },
+    {
+      "name": "MCP: jsonrpc other than \"2.0\" is malformed",
+      "expect": {
+        "plan.malformed": {
+          "code": -32600,
+          "message": "Invalid Request"
+        },
+        "plan.tools": false,
+        "plan.calls": [],
+        "plan.otherMessages": 0,
+        "plan.quotaMetric": null
+      },
+      "vars": {
+        "aforoCfg": {
+          "productType": "MCP_SERVER"
+        },
+        "aforoRequestText": "{\"jsonrpc\": \"1.0\", \"id\": 1, \"method\": \"tools/call\", \"params\": {\"name\": \"t\"}}"
+      },
+      "attributes": {
+        "method": "POST",
+        "requestPath": "/mcp"
+      }
+    },
+    {
+      "name": "MCP: jsonrpc as a number is malformed",
+      "expect": {
+        "plan.malformed": {
+          "code": -32600,
+          "message": "Invalid Request"
+        },
+        "plan.tools": false,
+        "plan.calls": [],
+        "plan.otherMessages": 0,
+        "plan.quotaMetric": null
+      },
+      "vars": {
+        "aforoCfg": {
+          "productType": "MCP_SERVER"
+        },
+        "aforoRequestText": "{\"jsonrpc\": 2.0, \"id\": 1, \"method\": \"tools/call\", \"params\": {\"name\": \"t\"}}"
+      },
+      "attributes": {
+        "method": "POST",
+        "requestPath": "/mcp"
+      }
+    },
+    {
+      "name": "MCP: a repeated method is malformed (DataWeave reads the first, most servers the last)",
+      "expect": {
+        "plan.malformed": {
+          "code": -32600,
+          "message": "Invalid Request"
+        },
+        "plan.tools": false,
+        "plan.calls": [],
+        "plan.otherMessages": 0,
+        "plan.quotaMetric": null
+      },
+      "vars": {
+        "aforoCfg": {
+          "productType": "MCP_SERVER"
+        },
+        "aforoRequestText": "{\"jsonrpc\": \"2.0\", \"id\": 1, \"method\": \"tools/list\", \"method\": \"tools/call\", \"params\": {\"name\": \"t\"}}"
+      },
+      "attributes": {
+        "method": "POST",
+        "requestPath": "/mcp"
+      }
+    },
+    {
+      "name": "MCP: a repeated jsonrpc is malformed",
+      "expect": {
+        "plan.malformed": {
+          "code": -32600,
+          "message": "Invalid Request"
+        },
+        "plan.tools": false,
+        "plan.calls": [],
+        "plan.otherMessages": 0,
+        "plan.quotaMetric": null
+      },
+      "vars": {
+        "aforoCfg": {
+          "productType": "MCP_SERVER"
+        },
+        "aforoRequestText": "{\"jsonrpc\": \"2.0\", \"jsonrpc\": \"2.0\", \"id\": 1, \"method\": \"tools/call\", \"params\": {\"name\": \"t\"}}"
+      },
+      "attributes": {
+        "method": "POST",
+        "requestPath": "/mcp"
+      }
+    },
+    {
+      "name": "MCP: repeated params are malformed",
+      "expect": {
+        "plan.malformed": {
+          "code": -32600,
+          "message": "Invalid Request"
+        },
+        "plan.tools": false,
+        "plan.calls": [],
+        "plan.otherMessages": 0,
+        "plan.quotaMetric": null
+      },
+      "vars": {
+        "aforoCfg": {
+          "productType": "MCP_SERVER"
+        },
+        "aforoRequestText": "{\"jsonrpc\": \"2.0\", \"id\": 1, \"method\": \"tools/call\", \"params\": {\"name\": \"a\"}, \"params\": {\"name\": \"b\"}}"
+      },
+      "attributes": {
+        "method": "POST",
+        "requestPath": "/mcp"
+      }
+    },
+    {
+      "name": "MCP: a tools/call naming its tool twice is malformed",
+      "expect": {
+        "plan.malformed": {
+          "code": -32600,
+          "message": "Invalid Request"
+        },
+        "plan.tools": false,
+        "plan.calls": [],
+        "plan.otherMessages": 0,
+        "plan.quotaMetric": null
+      },
+      "vars": {
+        "aforoCfg": {
+          "productType": "MCP_SERVER"
+        },
+        "aforoRequestText": "{\"jsonrpc\": \"2.0\", \"id\": 1, \"method\": \"tools/call\", \"params\": {\"name\": \"cheap\", \"name\": \"costly\"}}"
+      },
+      "attributes": {
+        "method": "POST",
+        "requestPath": "/mcp"
+      }
+    },
+    {
+      "name": "MCP: a method that is not a string is malformed",
+      "expect": {
+        "plan.malformed": {
+          "code": -32600,
+          "message": "Invalid Request"
+        },
+        "plan.tools": false,
+        "plan.calls": [],
+        "plan.otherMessages": 0,
+        "plan.quotaMetric": null
+      },
+      "vars": {
+        "aforoCfg": {
+          "productType": "MCP_SERVER"
+        },
+        "aforoRequestText": "{\"jsonrpc\": \"2.0\", \"id\": 1, \"method\": [\"tools/call\"], \"params\": {\"name\": \"t\"}}"
+      },
+      "attributes": {
+        "method": "POST",
+        "requestPath": "/mcp"
+      }
+    },
+    {
+      "name": "MCP: a batch with one bad message is refused whole",
+      "expect": {
+        "plan.malformed": {
+          "code": -32600,
+          "message": "Invalid Request"
+        },
+        "plan.tools": false,
+        "plan.calls": [],
+        "plan.otherMessages": 0,
+        "plan.quotaMetric": null
+      },
+      "vars": {
+        "aforoCfg": {
+          "productType": "MCP_SERVER"
+        },
+        "aforoRequestText": "[{\"jsonrpc\": \"2.0\", \"id\": \"x1\", \"method\": \"tools/call\", \"params\": {\"name\": \"a\"}}, {\"jsonrpc\": \"1.0\", \"id\": 9, \"method\": \"tools/call\", \"params\": {\"name\": \"old\"}}]"
+      },
+      "attributes": {
+        "method": "POST",
+        "requestPath": "/mcp"
+      }
+    },
+    {
+      "name": "MCP: a batch with a non-object entry is refused whole",
+      "expect": {
+        "plan.malformed": {
+          "code": -32600,
+          "message": "Invalid Request"
+        },
+        "plan.tools": false,
+        "plan.calls": [],
+        "plan.otherMessages": 0,
+        "plan.quotaMetric": null
+      },
+      "vars": {
+        "aforoCfg": {
+          "productType": "MCP_SERVER"
+        },
+        "aforoRequestText": "[{\"jsonrpc\": \"2.0\", \"id\": \"x1\", \"method\": \"tools/call\", \"params\": {\"name\": \"a\"}}, \"junk\"]"
+      },
+      "attributes": {
+        "method": "POST",
+        "requestPath": "/mcp"
+      }
+    },
+    {
+      "name": "MCP: an empty batch is malformed",
+      "expect": {
+        "plan.malformed": {
+          "code": -32600,
+          "message": "Invalid Request"
+        },
+        "plan.tools": false,
+        "plan.calls": [],
+        "plan.otherMessages": 0,
+        "plan.quotaMetric": null
+      },
+      "vars": {
+        "aforoCfg": {
+          "productType": "MCP_SERVER"
+        },
+        "aforoRequestText": "[]"
+      },
+      "attributes": {
+        "method": "POST",
+        "requestPath": "/mcp"
+      }
+    },
+    {
+      "name": "MCP: a JSON value that is not an object or array is malformed",
+      "expect": {
+        "plan.malformed": {
+          "code": -32600,
+          "message": "Invalid Request"
+        },
+        "plan.tools": false,
+        "plan.calls": [],
+        "plan.otherMessages": 0,
+        "plan.quotaMetric": null
+      },
+      "vars": {
+        "aforoCfg": {
+          "productType": "MCP_SERVER"
+        },
+        "aforoRequestText": "\"tools/call\""
+      },
+      "attributes": {
+        "method": "POST",
+        "requestPath": "/mcp"
+      }
+    },
+    {
+      "name": "MCP: JSON null is malformed",
+      "expect": {
+        "plan.malformed": {
+          "code": -32600,
+          "message": "Invalid Request"
+        },
+        "plan.tools": false,
+        "plan.calls": [],
+        "plan.otherMessages": 0,
+        "plan.quotaMetric": null
+      },
+      "vars": {
+        "aforoCfg": {
+          "productType": "MCP_SERVER"
+        },
+        "aforoRequestText": "null"
+      },
+      "attributes": {
+        "method": "POST",
+        "requestPath": "/mcp"
+      }
+    },
+    {
+      "name": "MCP: an object without jsonrpc (not JSON-RPC at all) is malformed",
+      "expect": {
+        "plan.malformed": {
+          "code": -32600,
+          "message": "Invalid Request"
+        },
+        "plan.tools": false,
+        "plan.calls": [],
+        "plan.otherMessages": 0,
+        "plan.quotaMetric": null
+      },
+      "vars": {
+        "aforoCfg": {
+          "productType": "MCP_SERVER"
+        },
+        "aforoRequestText": "{\"hello\": \"world\"}"
+      },
+      "attributes": {
+        "method": "POST",
+        "requestPath": "/mcp"
+      }
+    },
+    {
+      "name": "MCP: text after the JSON value is a parse error",
+      "expect": {
+        "plan.malformed": {
+          "code": -32700,
+          "message": "Parse error"
+        },
+        "plan.tools": false,
+        "plan.calls": [],
+        "plan.otherMessages": 0,
+        "plan.quotaMetric": null
+      },
+      "vars": {
+        "aforoCfg": {
+          "productType": "MCP_SERVER"
+        },
+        "aforoRequestText": "{\"jsonrpc\": \"2.0\", \"id\": 1, \"method\": \"tools/list\"} {\"jsonrpc\": \"2.0\", \"id\": 2, \"method\": \"tools/call\", \"params\": {\"name\": \"t\"}}"
+      },
+      "attributes": {
+        "method": "POST",
+        "requestPath": "/mcp"
+      }
+    },
+    {
+      "name": "MCP: a trailing comma is a parse error",
+      "expect": {
+        "plan.malformed": {
+          "code": -32700,
+          "message": "Parse error"
+        },
+        "plan.tools": false,
+        "plan.calls": [],
+        "plan.otherMessages": 0,
+        "plan.quotaMetric": null
+      },
+      "vars": {
+        "aforoCfg": {
+          "productType": "MCP_SERVER"
+        },
+        "aforoRequestText": "{\"jsonrpc\": \"2.0\", \"id\": 1, \"method\": \"tools/call\", \"params\": {\"name\": \"t\"},}"
+      },
+      "attributes": {
+        "method": "POST",
+        "requestPath": "/mcp"
+      }
+    },
+    {
+      "name": "MCP: a byte-order mark is a parse error",
+      "expect": {
+        "plan.malformed": {
+          "code": -32700,
+          "message": "Parse error"
+        },
+        "plan.tools": false,
+        "plan.calls": [],
+        "plan.otherMessages": 0,
+        "plan.quotaMetric": null
+      },
+      "vars": {
+        "aforoCfg": {
+          "productType": "MCP_SERVER"
+        },
+        "aforoRequestText": "\ufeff{\"jsonrpc\": \"2.0\", \"id\": 1, \"method\": \"tools/call\", \"params\": {\"name\": \"t\"}}"
+      },
+      "attributes": {
+        "method": "POST",
+        "requestPath": "/mcp"
+      }
+    },
+    {
+      "name": "MCP: a client's response to a server request (result, no method) is well-formed and bills nothing",
+      "expect": {
+        "plan.malformed": null,
+        "plan.tools": false,
+        "plan.calls": [],
+        "plan.otherMessages": 1,
+        "plan.quotaMetric": null
+      },
+      "vars": {
+        "aforoCfg": {
+          "productType": "MCP_SERVER"
+        },
+        "aforoRequestText": "{\"jsonrpc\": \"2.0\", \"id\": 5, \"result\": {\"content\": []}}"
+      },
+      "attributes": {
+        "method": "POST",
+        "requestPath": "/mcp"
+      }
+    },
+    {
+      "name": "MCP: a tools/call without params is well-formed and bills toolName unknown",
+      "expect": {
+        "plan.malformed": null,
+        "plan.tools": true,
+        "plan.calls": [
+          {
+            "toolName": "unknown",
+            "id": 1
+          }
+        ]
+      },
+      "vars": {
+        "aforoCfg": {
+          "productType": "MCP_SERVER"
+        },
+        "aforoRequestText": "{\"jsonrpc\": \"2.0\", \"id\": 1, \"method\": \"tools/call\"}"
+      },
+      "attributes": {
+        "method": "POST",
+        "requestPath": "/mcp"
+      }
+    },
+    {
+      "name": "MCP: a repeated id is not a billing question and is left to the server",
+      "expect": {
+        "plan.malformed": null,
+        "plan.tools": false
+      },
+      "vars": {
+        "aforoCfg": {
+          "productType": "MCP_SERVER"
+        },
+        "aforoRequestText": "{\"jsonrpc\": \"2.0\", \"id\": 1, \"id\": 2, \"method\": \"tools/list\"}"
+      },
+      "attributes": {
+        "method": "POST",
+        "requestPath": "/mcp"
+      }
+    },
+    {
+      "name": "MCP: a malformed body on an excluded path is not refused",
+      "expect": {
+        "plan.malformed": null,
+        "excluded": true,
+        "plan.tools": false
+      },
+      "vars": {
+        "aforoCfg": {
+          "productType": "MCP_SERVER"
+        },
+        "aforoRequestText": "{\"hello\":"
+      },
+      "attributes": {
+        "method": "POST",
+        "requestPath": "/health"
+      }
+    },
+    {
+      "name": "a malformed body on a non-MCP product is an ordinary call, not refused",
+      "expect": {
+        "plan.malformed": null,
+        "plan.plain": true,
+        "plan.quotaMetric": "api_calls"
+      },
+      "vars": {
+        "aforoRequestText": "{\"hello\":"
+      },
+      "attributes": {
+        "method": "POST",
+        "requestPath": "/mcp"
+      }
+    },
+    {
+      "name": "MCP: an unread body is never malformed (it bills one tools/call instead)",
+      "expect": {
+        "plan.malformed": null,
+        "plan.tools": true
+      },
+      "vars": {
+        "aforoCfg": {
+          "productType": "MCP_SERVER"
+        },
+        "aforoRequestText": null
+      },
+      "attributes": {
+        "method": "POST",
+        "requestPath": "/mcp"
+      }
+    },
+    {
       "name": "MCP: a GET (SSE stream) bills nothing",
       "expect": {
         "plan.tools": false,
         "plan.plain": false,
-        "plan.quotaMetric": null
+        "plan.quotaMetric": null,
+        "plan.malformed": null
       },
       "vars": {
         "aforoCfg": {
@@ -625,7 +1143,8 @@
       "expect": {
         "plan.tools": false,
         "plan.plain": true,
-        "plan.quotaMetric": "api_calls"
+        "plan.quotaMetric": "api_calls",
+        "plan.malformed": null
       },
       "vars": {
         "aforoRequestText": "{\"jsonrpc\": \"2.0\", \"id\": 1, \"method\": \"tools/call\", \"params\": {\"name\": \"t\"}}"

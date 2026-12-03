@@ -4,6 +4,22 @@ Format follows [Keep a Changelog](https://keepachangelog.com); versioning follow
 
 ## [Unreleased]
 
+## [3.3.0] — 2026-12-03
+
+Closes the two "partly" rows of the 2026-12-02 gateway × product-type check: AI_AGENT counted every agent of a customer under one id, and on MCP_SERVER a request body the policy could not read as JSON-RPC reached the API unbilled. Configuration properties unchanged. Not yet verified on a live Anypoint org.
+
+### Changed
+- **Each agent bills as itself (AI_AGENT, MCP_SERVER).** Introspection now returns `agentId` for an agent credential (pricing-service, same release). The policy keeps it with the cached answer and uses it as the event's `agentId`: AI_AGENT = upstream `X-Aforo-Agent-Id`, else the key's agent, else `agent-id`, else the product id; MCP_SERVER = upstream `X-Aforo-Agent-Id`, else the key's agent, else the customer. Before, all of a customer's agents were billed under `agent-id` or the product id (AI_AGENT) or the customer (MCP_SERVER), so per-agent session limits and the ingestor's agent → team lookup for budgets never saw the real agent. `sk_live_` keys, and an Aforo that does not send `agentId`, bill as before. An `agentId` longer than 36 characters or with control characters is ignored.
+- **Malformed MCP request bodies are refused (MCP_SERVER).** A POST body the policy read that is not well-formed JSON-RPC 2.0 gets **400** with a JSON-RPC error (`{"jsonrpc":"2.0","id":null,"error":{...}}`) before the API is called, is not billed and not quota-checked: `-32700` Parse error for anything that is not JSON (or an empty body), `-32600` Invalid Request for JSON that is not one message object or a non-empty array of them, a message without `"jsonrpc": "2.0"`, a non-string `method`, a repeated `jsonrpc`, `method` or `params`, or a `tools/call` naming its tool twice. Such bodies used to reach the API unbilled, and a lenient MCP server ran the tool (W6.5 live finding, 2026-11-10). A batch with one bad message is refused whole; it used to bill only its good messages. The key is checked first (401/403 as before); excluded paths and unread (chunked, over 1 MiB) bodies are not affected. WARN `MCP request refused with 400` at most once a minute.
+- Identity cache entries are version 2 (they carry `agentId`); entries cached by 3.2.0 are not used, so each key is introspected once more after the upgrade.
+
+### Fixed
+- **A repeated `"method"` key ran a tool unbilled.** DataWeave reads the first of a repeated JSON key and most JSON parsers (Node, Python) the last, so `{"jsonrpc":"2.0","method":"tools/list","method":"tools/call",...}` was seen here as `tools/list` (not billed) and run by the server as `tools/call`. It is now refused (above).
+
+### Known limits
+- Kong and Apigee still pass a malformed MCP body to the API unbilled.
+- Tests: `policy.test.cjs` structure checks, DataWeave scripts and `flow.test.cjs` scenarios; counts are in the pull request. Nothing was run on a Mule runtime.
+
 ## [3.2.0] — 2026-11-13
 
 Batching under load and put-back of undelivered usage (architecture re-check gap G362). Two new optional properties. Not yet verified on a live Anypoint org.

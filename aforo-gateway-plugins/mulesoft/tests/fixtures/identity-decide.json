@@ -57,7 +57,8 @@
           "otherMessages": 0,
           "metric": "api_calls",
           "toolMetric": null,
-          "quotaMetric": "api_calls"
+          "quotaMetric": "api_calls",
+          "malformed": null
         }
       },
       "aforoIdLookup": {
@@ -77,6 +78,7 @@
         "source": "introspection",
         "identity": {
           "customerId": "cust-9",
+          "agentId": null,
           "keyId": "key-9",
           "subscriptionId": "sub-9"
         },
@@ -90,7 +92,9 @@
         "cacheWrite.#json.expiresAtMs": null,
         "cacheWrite.#json.productType": "AI_AGENT",
         "warn": null,
-        "quota": null
+        "quota": null,
+        "cacheWrite.#json.v": 2,
+        "cacheWrite.#json.agentId": null
       },
       "vars": {
         "aforoIntrospection": {
@@ -203,7 +207,7 @@
         "outcome": "reject",
         "status": 401,
         "cacheWrite.#json": {
-          "v": 1,
+          "v": 2,
           "active": false,
           "storedAtMs": 1792653973000
         }
@@ -224,7 +228,7 @@
           "message": "Invalid authentication credentials"
         },
         "cacheWrite.#json": {
-          "v": 1,
+          "v": 2,
           "active": false,
           "storedAtMs": 1792653973000
         },
@@ -318,7 +322,7 @@
       "vars": {
         "aforoIdLookup": {
           "entry": {
-            "v": 1,
+            "v": 2,
             "active": true,
             "customerId": "cust-1",
             "productIds": [
@@ -345,7 +349,7 @@
       "vars": {
         "aforoIdLookup": {
           "entry": {
-            "v": 1,
+            "v": 2,
             "active": true,
             "customerId": "cust-1",
             "productIds": [
@@ -373,7 +377,7 @@
       "vars": {
         "aforoIdLookup": {
           "entry": {
-            "v": 1,
+            "v": 2,
             "active": false,
             "storedAtMs": 1792653971000
           },
@@ -396,7 +400,7 @@
       "vars": {
         "aforoIdLookup": {
           "entry": {
-            "v": 1,
+            "v": 2,
             "active": true,
             "customerId": "cust-1",
             "productIds": [
@@ -639,6 +643,253 @@
         "aforoIntrospection": {
           "status": 200,
           "text": "{\"active\": true, \"keyId\": \"key-9\", \"customerId\": \"cust-9\", \"subscriptionId\": \"sub-9\", \"subscriptionIds\": [\"sub-9\"], \"productIds\": [\"prod-7\", \"prod-8\"], \"productType\": \"AI_AGENT\", \"scopes\": [\"usage\"], \"expiresAt\": null}"
+        }
+      }
+    },
+    {
+      "name": "agent credential: the answer's agentId is on the identity and the cache entry",
+      "expect": {
+        "outcome": "allow",
+        "identity.agentId": "6b0d8f5e-2c1a-4e3b-9f7d-1a2b3c4d5e6f",
+        "identity.customerId": "cust-9",
+        "cacheWrite.#json.agentId": "6b0d8f5e-2c1a-4e3b-9f7d-1a2b3c4d5e6f",
+        "cacheWrite.#json.v": 2
+      },
+      "vars": {
+        "aforoIntrospection": {
+          "status": 200,
+          "text": "{\"active\": true, \"keyId\": \"key-9\", \"customerId\": \"cust-9\", \"subscriptionId\": \"sub-9\", \"subscriptionIds\": [\"sub-9\"], \"productIds\": [\"prod-7\", \"prod-8\"], \"productType\": \"AI_AGENT\", \"scopes\": [], \"expiresAt\": null, \"agentId\": \"6b0d8f5e-2c1a-4e3b-9f7d-1a2b3c4d5e6f\"}"
+        }
+      }
+    },
+    {
+      "name": "agentId inside the {success,data} envelope is read too",
+      "expect": {
+        "outcome": "allow",
+        "identity.agentId": "6b0d8f5e-2c1a-4e3b-9f7d-1a2b3c4d5e6f"
+      },
+      "vars": {
+        "aforoIntrospection": {
+          "status": 200,
+          "text": "{\"success\": true, \"data\": {\"active\": true, \"keyId\": \"key-9\", \"customerId\": \"cust-9\", \"subscriptionId\": \"sub-9\", \"subscriptionIds\": [\"sub-9\"], \"productIds\": [\"prod-7\", \"prod-8\"], \"productType\": \"AI_AGENT\", \"scopes\": [], \"expiresAt\": null, \"agentId\": \"6b0d8f5e-2c1a-4e3b-9f7d-1a2b3c4d5e6f\"}}"
+        }
+      }
+    },
+    {
+      "name": "an agentId over 36 characters is ignored: the events fall back",
+      "expect": {
+        "outcome": "allow",
+        "identity.agentId": null,
+        "cacheWrite.#json.agentId": null
+      },
+      "vars": {
+        "aforoIntrospection": {
+          "status": 200,
+          "text": "{\"active\": true, \"keyId\": \"key-9\", \"customerId\": \"cust-9\", \"subscriptionId\": \"sub-9\", \"subscriptionIds\": [\"sub-9\"], \"productIds\": [\"prod-7\", \"prod-8\"], \"productType\": \"AI_AGENT\", \"scopes\": [], \"expiresAt\": null, \"agentId\": \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}"
+        }
+      }
+    },
+    {
+      "name": "an agentId with a control character is ignored",
+      "expect": {
+        "outcome": "allow",
+        "identity.agentId": null
+      },
+      "vars": {
+        "aforoIntrospection": {
+          "status": 200,
+          "text": "{\"active\": true, \"keyId\": \"key-9\", \"customerId\": \"cust-9\", \"subscriptionId\": \"sub-9\", \"subscriptionIds\": [\"sub-9\"], \"productIds\": [\"prod-7\", \"prod-8\"], \"productType\": \"AI_AGENT\", \"scopes\": [], \"expiresAt\": null, \"agentId\": \"agt\\n1\"}"
+        }
+      }
+    },
+    {
+      "name": "a cached entry's agentId reaches the identity",
+      "expect": {
+        "outcome": "allow",
+        "source": "cache",
+        "identity.agentId": "6b0d8f5e-2c1a-4e3b-9f7d-1a2b3c4d5e6f",
+        "cacheWrite": null
+      },
+      "vars": {
+        "aforoIdLookup": {
+          "entry": {
+            "v": 2,
+            "active": true,
+            "customerId": "cust-1",
+            "agentId": "6b0d8f5e-2c1a-4e3b-9f7d-1a2b3c4d5e6f",
+            "productIds": [
+              "prod-7"
+            ],
+            "keyId": "key-1",
+            "subscriptionId": "sub-1",
+            "productType": "AI_AGENT",
+            "expiresAtMs": null,
+            "storedAtMs": 1792653943000
+          },
+          "fresh": true,
+          "staleUsable": true,
+          "introspect": false
+        }
+      }
+    },
+    {
+      "name": "MCP: a malformed body with a good key is refused 400 with a JSON-RPC parse error; the key is still cached",
+      "expect": {
+        "outcome": "reject",
+        "status": 400,
+        "headers": {},
+        "body": {
+          "jsonrpc": "2.0",
+          "id": null,
+          "error": {
+            "code": -32700,
+            "message": "Parse error"
+          }
+        },
+        "reason": "malformed MCP request (Parse error)",
+        "quota": null,
+        "warn.kind": "mcp-malformed",
+        "cacheWrite.#json.active": true
+      },
+      "vars": {
+        "aforoCfg": {
+          "productType": "MCP_SERVER",
+          "quotaEnabled": true
+        },
+        "aforoReq": {
+          "method": "POST",
+          "path": "/mcp",
+          "plan": {
+            "productType": "MCP_SERVER",
+            "tools": false,
+            "plain": false,
+            "quotaMetric": null,
+            "malformed": {
+              "code": -32700,
+              "message": "Parse error"
+            }
+          }
+        },
+        "aforoIntrospection": {
+          "status": 200,
+          "text": "{\"active\": true, \"keyId\": \"key-9\", \"customerId\": \"cust-9\", \"subscriptionId\": \"sub-9\", \"subscriptionIds\": [\"sub-9\"], \"productIds\": [\"prod-7\", \"prod-8\"], \"productType\": \"AI_AGENT\", \"scopes\": [], \"expiresAt\": null}"
+        }
+      },
+      "absent": [
+        "identity"
+      ]
+    },
+    {
+      "name": "MCP: Invalid Request (-32600) is answered with its own code",
+      "expect": {
+        "outcome": "reject",
+        "status": 400,
+        "body.error": {
+          "code": -32600,
+          "message": "Invalid Request"
+        },
+        "body.id": null
+      },
+      "vars": {
+        "aforoCfg": {
+          "productType": "MCP_SERVER"
+        },
+        "aforoReq": {
+          "plan": {
+            "productType": "MCP_SERVER",
+            "tools": false,
+            "plain": false,
+            "quotaMetric": null,
+            "malformed": {
+              "code": -32600,
+              "message": "Invalid Request"
+            }
+          }
+        },
+        "aforoIntrospection": {
+          "status": 200,
+          "text": "{\"active\": true, \"keyId\": \"key-9\", \"customerId\": \"cust-9\", \"subscriptionId\": \"sub-9\", \"subscriptionIds\": [\"sub-9\"], \"productIds\": [\"prod-7\", \"prod-8\"], \"productType\": \"AI_AGENT\", \"scopes\": [], \"expiresAt\": null}"
+        }
+      }
+    },
+    {
+      "name": "MCP: a malformed body without a key gets 401 first",
+      "expect": {
+        "outcome": "reject",
+        "status": 401,
+        "body": {
+          "message": "No API key found in request"
+        }
+      },
+      "vars": {
+        "aforoCfg": {
+          "productType": "MCP_SERVER"
+        },
+        "aforoReq": {
+          "key": null,
+          "keyHash": null,
+          "keyProblem": "missing",
+          "plan": {
+            "malformed": {
+              "code": -32700,
+              "message": "Parse error"
+            }
+          }
+        },
+        "aforoIdLookup": {
+          "introspect": false
+        }
+      }
+    },
+    {
+      "name": "MCP: a malformed body with a key for another product gets 403 first",
+      "expect": {
+        "outcome": "reject",
+        "status": 403
+      },
+      "vars": {
+        "aforoCfg": {
+          "productType": "MCP_SERVER",
+          "productId": "prod-other"
+        },
+        "aforoReq": {
+          "plan": {
+            "malformed": {
+              "code": -32700,
+              "message": "Parse error"
+            }
+          }
+        },
+        "aforoIntrospection": {
+          "status": 200,
+          "text": "{\"active\": true, \"keyId\": \"key-9\", \"customerId\": \"cust-9\", \"subscriptionId\": \"sub-9\", \"subscriptionIds\": [\"sub-9\"], \"productIds\": [\"prod-7\", \"prod-8\"], \"productType\": \"AI_AGENT\", \"scopes\": [], \"expiresAt\": null}"
+        }
+      }
+    },
+    {
+      "name": "MCP: a malformed body is refused under identity-fail-open too; the introspection warning still says fail-open",
+      "expect": {
+        "outcome": "reject",
+        "status": 400,
+        "warn.kind": "introspection",
+        "warn.message": "[aforo-metering] introspection failed (HTTP 502): identity-fail-open is on, the call passes unchecked and unmetered. Repeats suppressed for 60 s."
+      },
+      "vars": {
+        "aforoCfg": {
+          "productType": "MCP_SERVER",
+          "identityFailOpen": true
+        },
+        "aforoReq": {
+          "plan": {
+            "malformed": {
+              "code": -32600,
+              "message": "Invalid Request"
+            }
+          }
+        },
+        "aforoIntrospection": {
+          "status": 502,
+          "text": ""
         }
       }
     }

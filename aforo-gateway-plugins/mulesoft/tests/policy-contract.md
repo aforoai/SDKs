@@ -1,11 +1,11 @@
-# MuleSoft policy 3.2.0 — live contract checklist
+# MuleSoft policy 3.3.0 — live contract checklist
 
 `dataweave.test.cjs` runs the policy's DataWeave under the DataWeave CLI, `flow.test.cjs` runs delivery scenarios on those scripts with a stand-in store and ingestor, and `policy.test.cjs` checks the template's structure. None runs a Mule runtime: custom policies need the Enterprise runtime with API Gateway. Run this checklist on a **test API instance** before rolling 3.0.0 out, and after any runtime upgrade.
 
 ## Setup
 
 - A test API instance (a basic-endpoint proxy is enough) whose upstream echoes the request headers and can be told which response headers and status to return, e.g. a small mock that answers `X-Aforo-*` headers from query parameters.
-- `aforo-metering` 3.2.0 applied with `aforo-endpoint`, `aforo-api-key` (scope `usage:ingest`), `aforo-tenant-id` and `aforo-product-id` for a test product; `quota-enabled: true`.
+- `aforo-metering` 3.3.0 applied with `aforo-endpoint`, `aforo-api-key` (scope `usage:ingest`), `aforo-tenant-id` and `aforo-product-id` for a test product; `quota-enabled: true`.
 - Keys from Aforo: `KEY` (subscribed to the product), `KEY_OTHER` (active, another product), `KEY_NONE` (active, `productIds: []`), `KEY_REVOKED`, and for an AI_AGENT / MCP product an agent client secret (48 lowercase hex).
 - Access to the tenant's ingested events in Aforo and to the runtime's log.
 
@@ -42,10 +42,12 @@
 | 17 | API, upstream 404 / 500 | one event, `statusCode` 404 / 500, `executionStatus` ERROR |
 | 18 | API backed by an APIkit app, unknown resource | the app's 404 reaches the client unchanged; one event with 404 |
 | 19 | AGENTIC_API, client sends `traceparent` | `traceId` = the event's `idempotencyKey` (not the traceparent); with upstream `X-Aforo-Trace-Id: g1`: `traceId` g1 |
-| 20 | AI_AGENT, upstream `X-Aforo-Agent-Id: a1`, `X-Aforo-Session-Id: s1` | `agentId` a1, `sessionId` s1, `traceId` s1; without them: `agent-id` (else the product id) and the request id |
-| 21 | MCP_SERVER, batch with 2 `tools/call` + `tools/list` | 2 events, `toolName` each, `agentId` = the customer, `sessionId` = the upstream's `Mcp-Session-Id` |
+| 20 | AI_AGENT, upstream `X-Aforo-Agent-Id: a1`, `X-Aforo-Session-Id: s1` | `agentId` a1, `sessionId` s1, `traceId` s1; without them, called with an `sk_live_` key: `agent-id` (else the product id) and the request id |
+| 20b | AI_AGENT, no upstream headers; call once with agent A's client secret and once with agent B's (two agents of the same customer) | two events with the same `customerId`, `agentId` = A's agent id and B's agent id (as in the Aforo portal), not the product id |
+| 21 | MCP_SERVER, batch with 2 `tools/call` + `tools/list`, agent client secret | 2 events, `toolName` each, `agentId` = the credential's agent id, `sessionId` = the upstream's `Mcp-Session-Id`; with an `sk_live_` key `agentId` = the customer |
 | 22 | MCP_SERVER, `initialize` / `tools/list` / `ping` alone | allowed even when the customer is at a hard limit; no event |
 | 23 | MCP_SERVER, body with `params._meta.agent_id: spoof` | `agentId` is not `spoof` |
+| 23a | MCP_SERVER, bodies `{"method":"tools/call","params":{"name":"t"}}` (no `jsonrpc`), `{"jsonrpc":"2.0","id":1,"method":"tools/list","method":"tools/call","params":{"name":"t"}}`, `{"jsonrpc":` and an empty body, each with `KEY` | 400, `Content-Type: application/json`, body `{"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"Invalid Request"}}` (-32700 `Parse error` for the last two); the upstream not called; no event; one WARN `MCP request refused with 400` per minute. Without a key: 401 |
 | 23b | MCP_SERVER, `tools/call` sent chunked (`curl -H "Transfer-Encoding: chunked" --data-binary @call.json`) | the API answers normally; exactly one MCP_SERVER event with `toolName: unknown` and the tool-call metric, as for a call over 1 MiB; a customer at a hard limit gets 429; WARN `MCP request body not read (the request has Transfer-Encoding and no declared length)`; a second chunked call within 60 s logs that line at DEBUG only |
 | 24 | `metric-mappings` `[{"pathPattern":"^/v1/search","metricName":"searches"}]`, call `/v1/search?q=x` | `metricName` searches; quota checked for searches |
 

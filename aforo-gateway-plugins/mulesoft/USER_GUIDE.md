@@ -1,6 +1,6 @@
 # Aforo for MuleSoft — User Guide
 
-**Version:** 3.2.0 · **Updated:** 2026-11-13 · **Audience:** engineers who own an API in Anypoint API Manager and sell it through Aforo.
+**Version:** 3.3.0 · **Updated:** 2026-12-03 · **Audience:** engineers who own an API in Anypoint API Manager and sell it through Aforo.
 
 Normally you do none of this by hand: when you connect your Anypoint org in Aforo and deploy an Aforo product to an API instance, Aforo publishes the policy to your Exchange and applies it with the right configuration. This guide explains what that does, how to do it manually, and how to check it.
 
@@ -37,7 +37,7 @@ The policy reads only these. Aforo's deploy sets them per API instance; in API M
 | `default-metric` | `api_calls` | Metric of calls no mapping matches (an MCP tool call: `mcp_server.tool_invocations` unless this is set). On MCP, set it to the product's metric: Aforo refuses `mcp_server.tool_invocations` unless the tenant registered it. |
 | `metric-mappings` | none | JSON array `[{"pathPattern": "^/v1/search", "method": "GET", "metricName": "searches"}]`, first match wins. `pathPattern` is a **Lua pattern**, as on Kong (`%d`, `%w`, `[...]`, `.-`, `^`, `$`; unanchored unless it starts with `^`); `%b`, `%f` and back-references are not supported and skip the rule. `method` is optional. |
 | `quantity-header` | `X-Aforo-Quantity` | Upstream response header with the event quantity. |
-| `agent-id` | the Aforo product id | AI_AGENT: the agent when the upstream sends no `X-Aforo-Agent-Id`. At most 36 characters. |
+| `agent-id` | the Aforo product id | AI_AGENT: the agent when the upstream sends no `X-Aforo-Agent-Id` and the key is not an agent credential (an agent credential always bills as its own agent). At most 36 characters. |
 | `trace-id-header` | `X-Aforo-Trace-Id` | AGENTIC_API: upstream response header naming the trace. |
 | `status-outcomes` | none | `{"404": "VALIDATION_FAILED"}` (or `404=VALIDATION_FAILED,429=ERROR`): `executionStatus` per HTTP status. |
 | `exclude-paths` | `/health,/ready,/metrics` | Paths neither metered nor quota-checked (the key is still checked). An entry matches itself and the paths below it, not `/healthcare`. `none` meters every path. |
@@ -53,8 +53,8 @@ Values are rendered into the policy as text. A value must not contain `${` (Mule
 
 ## 4. Install by hand
 
-1. **Build** the jar ([README → Build](README.md#build)), or take `aforo-metering-3.2.0-mule-policy.jar` from the release.
-2. **Publish** it to your Exchange as a policy: groupId = your Anypoint organization id, assetId `aforo-metering`, version `3.2.0`, with `aforo-metering.yaml` as the `policy-definition`. Either `./mvnw deploy -Danypoint.org.id=<org id>` from `aforo-metering/`, or Exchange → Publish new asset → Policy, uploading both files.
+1. **Build** the jar ([README → Build](README.md#build)), or take `aforo-metering-3.3.0-mule-policy.jar` from the release.
+2. **Publish** it to your Exchange as a policy: groupId = your Anypoint organization id, assetId `aforo-metering`, version `3.3.0`, with `aforo-metering.yaml` as the `policy-definition`. Either `./mvnw deploy -Danypoint.org.id=<org id>` from `aforo-metering/`, or Exchange → Publish new asset → Policy, uploading both files.
 3. **Apply** it in API Manager → your API instance → Policies → Add policy → *Aforo Usage Metering*, filling in the properties above. Put it **first** in the policy order (it is the API's authentication). If browsers call the API, apply MuleSoft's CORS policy before it.
 4. **Map** the product in Aforo (Aforo's deploy records the API instance id against the product).
 
@@ -95,6 +95,12 @@ Publish 3.1.0 as a new version of the asset and update the policy on each API in
 - Events the ingestor marks `"retryable": true` are re-sent; `"retryable": false` events are dropped even if their message says "could not be stored".
 - The log line for lost usage is now `USAGE NOT DELIVERED (<reason>)`.
 
+**From 3.2.0 to 3.3.0:** publish and apply 3.3.0; properties are unchanged. What changes:
+
+- **Each agent bills as itself.** On `AI_AGENT` and `MCP_SERVER`, a call made with an agent credential is billed to that agent (the `agentId` Aforo's introspection now returns), so a customer's agents are counted separately and their team budgets apply. Before, every call of an `AI_AGENT` product went under `agent-id` or the product id, and every MCP tool call under the customer, unless your API sent `X-Aforo-Agent-Id` (which still wins). Calls made with an `sk_live_` key bill as before.
+- **Malformed MCP requests are refused.** On `MCP_SERVER`, a POST body that is not well-formed JSON-RPC 2.0 gets 400 with a JSON-RPC error (`-32700` Parse error or `-32600` Invalid Request) and never reaches your API. It used to reach your API unbilled. Well-formed requests, GETs, chunked or over-1 MiB bodies and excluded paths are unaffected. See the [README](README.md#product-types) for exactly what is refused.
+- Keys cached by 3.2.0 are introspected again once after the upgrade.
+
 **From 3.1.3 to 3.2.0:** publish and apply 3.2.0. Two optional properties are new, `pending-max-entries` and `pending-ttl-s`; leaving them empty gives the defaults. What changes:
 
 - Under light traffic nothing: one call, one request, sent at once.
@@ -118,6 +124,7 @@ All log lines start with `[aforo-metering]`.
 | `introspection failed (no response: …): using the cached answer` | Aforo unreachable; cached answers are used up to `identity-stale-ttl-s` |
 | `introspection failed (…): answering 503` | Aforo unreachable and no usable cached answer |
 | `quota check unavailable (…): failing OPEN` | quota not enforced while the check fails |
+| `MCP request refused with 400 (JSON-RPC Parse error \| Invalid Request): …` | an MCP client sent a body that is not well-formed JSON-RPC 2.0; it got 400 and your API was not called. Fix the client |
 | `could not remove the x-api-key header before the upstream` | the runtime refused the request rewrite; the call still went through, with the header |
 | `USAGE EVENT REFUSED (permanent, not retried): <metric> <key>: <reason>` | the ingestor rejected an event (unknown metric, unknown customer, missing field) |
 | `USAGE NOT DELIVERED (<reason>): N event(s) put back for a later call's delivery` | the ingestor did not take those events in 3 attempts (or the delivery failed). Nothing is lost yet: the next call's delivery sends them again, with the same keys |
