@@ -6,6 +6,15 @@ This bundle ships on the Aforo gateway-plugins line; the whole repo is versioned
 
 ## [Unreleased]
 
+## [3.1.4] — 2026-12-03
+
+First live calls through both shared flows (Apigee X eval org, organization-service one-click deploy): every call was served, but no usage event and no quota check ever reached Aforo. Re-import and deploy both shared flows; no KVM change.
+
+### Fixed
+- **Events, quota checks and JWT revocation checks reach Aforo.** The five ServiceCallouts had `<URL>https://{…HostPath}</URL>`, one variable holding host and path. Apigee X takes the whole value as the host, so the call went to the bare host and failed (404 at Aforo's load balancer; `servicecallout.*.failed = true`). With `continueOnError` the API call still worked, so nothing looked wrong: `async` and `sync` delivery lost every event, and the quota check always failed open (never a 429). The URLs are now `https://{…Host}{…Path}`: the scripts split the value with the new `aforoSplitHostPath` and set `private.aforo.endpointHost` / `endpointPath`, `aforo.access.quotaHost` / `quotaPath` and `aforo.access.revocationHost` / `revocationPath` (the `…HostPath` variables stay, for logs and checks). Verified live on 2026-12-03: host and path in two variables, and a query string in the path variable (`?jti=a%2Fb%3Dc&keyId=k1&clientId=`), arrive unchanged; one variable gives 404. With 3.1.4, API, AI_AGENT, MCP_SERVER and AGENTIC_API calls each sent their event, and a DENY from the quota check gave 429 with `Retry-After`.
+- Tests: static checks 32 (the URL check now requires a host variable then a path variable), unit tests 22 (+1, `aforoSplitHostPath`), flow tests 82.
+
+
 ## [3.1.3] — 2026-10-30
 
 Fixes from the wave 6 live test on an Apigee X eval org, where neither shared flow deployed (F11, F12, F13). Import and deploy both bundles, and deploy `aforo-metering` with a service account. No KVM key changes. Each change below matches a form the eval org accepted at import or deploy; the flows have not yet carried a live call.

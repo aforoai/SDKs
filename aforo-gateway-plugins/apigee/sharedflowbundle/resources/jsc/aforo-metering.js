@@ -38,6 +38,9 @@
  *
  * Output:
  *   private.aforo.endpointHostPath   aforo_endpoint without its https://
+ *   private.aforo.endpointHost / endpointPath   the same split in two, for
+ *       the policies' https://{host}{path} (one variable for both sends
+ *       the call to the bare host)
  *   private.aforo.pubsubProject / pubsubTopicId   pubsub_topic split up
  *       (Apigee refuses a <URL> or <Topic> that is only a variable, so the
  *       policies hold the literal part and these fill it in)
@@ -193,7 +196,12 @@ if (pubsubTopic) {
     print('[aforo-metering] pubsub_topic is not projects/{project}/topics/{topic}: delivering by async HTTP instead');
 }
 var endpointHostPath = aforoHostPath(aforoCfg('endpoint'));
-if (endpointHostPath) context.setVariable('private.aforo.endpointHostPath', endpointHostPath);
+if (endpointHostPath) {
+    var endpointUrl = aforoSplitHostPath(endpointHostPath);
+    context.setVariable('private.aforo.endpointHostPath', endpointHostPath);
+    context.setVariable('private.aforo.endpointHost', endpointUrl[0]);
+    context.setVariable('private.aforo.endpointPath', endpointUrl[1]);
+}
 
 // ── Should this call be billed at all? ──
 var skipReason = '';

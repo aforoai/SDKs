@@ -7,8 +7,10 @@
      event the ingestor does not store is lost silently. X-API-Key alone: the
      ingestor takes the tenant from the key. A URL that is only a variable
      fails at deploy (MalformedTargetUrl), so the scheme is literal and
-     aforo-metering.js sets the host and path; an http:// aforo_endpoint is
-     refused there, never upgraded. -->
+     aforo-metering.js sets the host and the path, as two variables: with
+     both in one, Apigee X sends the call to the bare host (404; live test
+     2026-12-03). An http:// aforo_endpoint is refused there, never
+     upgraded. -->
 <ServiceCallout name="AforoMeteringSendAsync" continueOnError="true">
     <DisplayName>Aforo Metering - Send Events (no wait)</DisplayName>
     <Request variable="aforo.calloutRequestAsync" clearPayload="true">
@@ -27,6 +29,6 @@
             <Property name="connect.timeout.millis">2000</Property>
             <Property name="io.timeout.millis">5000</Property>
         </Properties>
-        <URL>https://{private.aforo.endpointHostPath}</URL>
+        <URL>https://{private.aforo.endpointHost}{private.aforo.endpointPath}</URL>
     </HTTPTargetConnection>
 </ServiceCallout>

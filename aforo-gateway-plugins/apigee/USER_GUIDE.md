@@ -1,6 +1,6 @@
 # Aforo for Apigee X: user guide
 
-**Version:** 3.1.3 · **Updated:** 2026-10-30 · **Audience:** engineers running Apigee X or hybrid who want their API metered and quota-enforced by Aforo without changing their API.
+**Version:** 3.1.4 · **Updated:** 2026-12-03 · **Audience:** engineers running Apigee X or hybrid who want their API metered and quota-enforced by Aforo without changing their API.
 
 Aforo's organization service normally does every step below when you connect your Apigee org in Aforo and deploy a product to it. This guide does it by hand: for a test org, for troubleshooting, or to see exactly what Aforo changes. The [README](README.md) is the reference for every setting.
 
@@ -192,6 +192,7 @@ Nothing to change: 3.1.0 adds the opt-in `pubsub` delivery mode and the `pubsub_
 | Symptom | Check |
 |---|---|
 | Every call 401 | Is the key the app's **consumerKey**, approved, with an API product that includes this proxy? With JWT on, is there a valid `Authorization: Bearer`? |
+| Calls pass but nothing in Aforo, and never a 429 | A bundle older than 3.1.4: in a Debug session the ServiceCallouts `AforoMeteringSendAsync` / `AforoQuotaCheck` show `servicecallout.*.failed = true` and status 404, because Apigee X sent them to the bare host. Import this version of both shared flows. |
 | Calls pass but nothing in Aforo | Debug: `aforo.skipReason`. Look for `no verified customer` (attribute missing), `API product … has no Aforo settings`, or `KVM aforo_endpoint or api_key is not set`. In `async` mode, also try `sync` to see the ingestor's answer. |
 | `aforo.skipReason` says `not an https URL` | `aforo_endpoint` is `http://`. Only https works; nothing is sent until it is changed. |
 | `MISSING_SERVICE_ACCOUNT` when deploying `aforo-metering` | Deploy with `serviceAccount=` as in Step 1. It is needed in every delivery mode. |

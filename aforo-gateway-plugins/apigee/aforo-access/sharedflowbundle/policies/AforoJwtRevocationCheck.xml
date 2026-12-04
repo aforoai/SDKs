@@ -5,7 +5,9 @@
      Azure fragment's timeout; Apigee takes only a literal here).
      continueOnError="true": no answer is read by AforoJwtRevocationDecide.
      The URL's scheme is literal: Apigee refuses a URL that is only a variable
-     at deploy (MalformedTargetUrl). The variable holds host, path and query. -->
+     at deploy (MalformedTargetUrl). Host and path (with the query) are two
+     variables: with both in one, Apigee X sends the call to the bare host
+     (404; live test 2026-12-03). -->
 <ServiceCallout name="AforoJwtRevocationCheck" continueOnError="true">
     <DisplayName>Aforo Access - JWT Revocation Check</DisplayName>
     <Request variable="aforo.access.revocationRequest" clearPayload="true">
@@ -24,6 +26,6 @@
             <Property name="connect.timeout.millis">2000</Property>
             <Property name="io.timeout.millis">2000</Property>
         </Properties>
-        <URL>https://{aforo.access.revocationHostPath}</URL>
+        <URL>https://{aforo.access.revocationHost}{aforo.access.revocationPath}</URL>
     </HTTPTargetConnection>
 </ServiceCallout>
