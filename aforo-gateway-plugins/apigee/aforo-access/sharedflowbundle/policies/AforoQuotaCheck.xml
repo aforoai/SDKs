@@ -6,7 +6,9 @@
      continueOnError="true": a timeout or error is read by AforoQuotaDecide,
      which fails open unless quota_fail_open is "false". The URL's scheme is
      literal: Apigee refuses a URL that is only a variable at deploy
-     (MalformedTargetUrl). The variable holds host and path. -->
+     (MalformedTargetUrl). Host and path are two variables: with both in
+     one, Apigee X sends the call to the bare host (404; live test
+     2026-12-03). -->
 <ServiceCallout name="AforoQuotaCheck" continueOnError="true">
     <DisplayName>Aforo Access - Pre-flight Quota Check</DisplayName>
     <Request variable="aforo.access.quotaRequest" clearPayload="true">
@@ -28,6 +30,6 @@
             <Property name="connect.timeout.millis">1500</Property>
             <Property name="io.timeout.millis">1500</Property>
         </Properties>
-        <URL>https://{aforo.access.quotaHostPath}</URL>
+        <URL>https://{aforo.access.quotaHost}{aforo.access.quotaPath}</URL>
     </HTTPTargetConnection>
 </ServiceCallout>

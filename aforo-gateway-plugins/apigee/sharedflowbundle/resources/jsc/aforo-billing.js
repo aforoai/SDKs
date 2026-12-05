@@ -62,6 +62,22 @@ function aforoHostPath(url) {
     return m ? m[1] : '';
 }
 
+// [host, path] for a ServiceCallout <URL> of the form https://{host}{path}.
+// Host and path must be two variables: with both in one, https://{hostPath},
+// Apigee X takes the whole value as the host and the call fails (404 at the
+// load balancer; live test 2026-12-03), so no event or quota check ever
+// reached Aforo. Host: up to the first / ? or #. Path: the rest with its
+// query, '/' when there is none. ['', ''] for ''.
+function aforoSplitHostPath(hostPath) {
+    var hp = hostPath || '';
+    var host = hp.split(/[\/?#]/)[0];
+    if (!host) return ['', ''];
+    var rest = hp.substring(host.length);
+    if (rest === '') rest = '/';
+    else if (rest.charAt(0) !== '/') rest = '/' + rest;
+    return [host, rest];
+}
+
 function aforoFlag(name, dflt) {
     var v = aforoCfg(name).toLowerCase();
     if (v === 'true') return true;

@@ -27,7 +27,7 @@
  * and for the quota steps:
  *   aforo.access.checkQuota      "true" when the pre-flight check runs
  *   aforo.access.preflightMetric the metric it asks about
- *   aforo.access.quotaCacheKey / quotaCacheTtlSec / quotaHostPath / quotaBody
+ *   aforo.access.quotaCacheKey / quotaCacheTtlSec / quotaHostPath / quotaHost / quotaPath / quotaBody
  */
 
 var VERIFY_POLICY = 'AforoVerifyApiKey';
@@ -112,6 +112,9 @@ if (skip) {
             context.setVariable('aforo.access.checkQuota', 'true');
             context.setVariable('aforo.access.preflightMetric', metric);
             context.setVariable('aforo.access.quotaHostPath', hostPath);
+            var quotaUrl = aforoSplitHostPath(hostPath);
+            context.setVariable('aforo.access.quotaHost', quotaUrl[0]);
+            context.setVariable('aforo.access.quotaPath', quotaUrl[1]);
             context.setVariable('aforo.access.quotaBody',
                 JSON.stringify({ customerId: customerId, metricName: metric }));
             // Tenant in the key: customer ids are unique only within a tenant.

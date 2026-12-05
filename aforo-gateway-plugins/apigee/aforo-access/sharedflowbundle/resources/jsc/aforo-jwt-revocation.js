@@ -71,12 +71,18 @@ function prepare() {
         print('[aforo-access] jwt revocation check: aforo_org_service_url is not set or not https; ' +
             'treated as no answer (jti_check_fallback applies)');
         context.setVariable('aforo.access.revocationHostPath', '');
+        context.setVariable('aforo.access.revocationHost', '');
+        context.setVariable('aforo.access.revocationPath', '');
         return;
     }
-    context.setVariable('aforo.access.revocationHostPath', hostPath + TOKEN_STATUS_PATH +
+    var revocationHostPath = hostPath + TOKEN_STATUS_PATH +
         '?jti=' + encodeURIComponent(jti) +
         '&keyId=' + encodeURIComponent(keyId) +
-        '&clientId=' + encodeURIComponent(clientId));
+        '&clientId=' + encodeURIComponent(clientId);
+    var revocationUrl = aforoSplitHostPath(revocationHostPath);
+    context.setVariable('aforo.access.revocationHostPath', revocationHostPath);
+    context.setVariable('aforo.access.revocationHost', revocationUrl[0]);
+    context.setVariable('aforo.access.revocationPath', revocationUrl[1]);
 }
 
 function call() {

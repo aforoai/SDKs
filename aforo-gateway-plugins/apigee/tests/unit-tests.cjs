@@ -229,6 +229,18 @@ test('request path: base path + suffix, "/" base path, empty -> "/"', () => {
     assert.strictEqual(lib({}).aforoRequestPath(), '/');
 });
 
+test('aforoSplitHostPath: host and path as two values for https://{host}{path}; the path keeps its query (live 2026-12-03)', () => {
+    const L = lib();
+    const split = (v) => JSON.stringify(L.aforoSplitHostPath(v));  // arrays from the sandbox: compare as JSON
+    assert.strictEqual(split('api.aforo.ai/v1/ingest/batch'), JSON.stringify(['api.aforo.ai', '/v1/ingest/batch']));
+    assert.strictEqual(split('h:8443/p?a=1&b=%2F'), JSON.stringify(['h:8443', '/p?a=1&b=%2F']));
+    assert.strictEqual(split('h'), JSON.stringify(['h', '/']));
+    assert.strictEqual(split('h?q=1'), JSON.stringify(['h', '/?q=1']));
+    for (const empty of ['', null, undefined]) assert.strictEqual(split(empty), JSON.stringify(['', '']), String(empty));
+    assert.strictEqual(split(L.aforoHostPath('https://api.aforo.ai/api/v1/quota/check')),
+        JSON.stringify(['api.aforo.ai', '/api/v1/quota/check']));
+});
+
 test('aforoHostPath: https URL without its scheme; anything else is empty, never upgraded (F13)', () => {
     const L = lib();
     assert.strictEqual(L.aforoHostPath('https://api.aforo.ai/v1/ingest/batch'), 'api.aforo.ai/v1/ingest/batch');

@@ -169,13 +169,13 @@ test('request-side checks live only in aforo-access: no VerifyJWT, VerifyAPIKey 
     assert.strictEqual(jwt && jwt.name, 'VerifyJWT');
 });
 
-test('every ServiceCallout URL has a literal https://, the Topic the projects/.../topics/... form: Apigee refuses a bare variable (F11, F13)', () => {
+test('every ServiceCallout URL is a literal https:// then a host variable then a path variable, the Topic the projects/.../topics/... form: Apigee refuses a bare variable (F11, F13) and sends https://{hostAndPath} to the bare host (live 2026-12-03)', () => {
     const want = {
-        AforoJwtRevocationCheck: 'https://{aforo.access.revocationHostPath}',
-        AforoQuotaCheck: 'https://{aforo.access.quotaHostPath}',
-        AforoMeteringSendAsync: 'https://{private.aforo.endpointHostPath}',
-        AforoMeteringSendEvent: 'https://{private.aforo.endpointHostPath}',
-        AforoMeteringSendEventRetry1: 'https://{private.aforo.endpointHostPath}'
+        AforoJwtRevocationCheck: 'https://{aforo.access.revocationHost}{aforo.access.revocationPath}',
+        AforoQuotaCheck: 'https://{aforo.access.quotaHost}{aforo.access.quotaPath}',
+        AforoMeteringSendAsync: 'https://{private.aforo.endpointHost}{private.aforo.endpointPath}',
+        AforoMeteringSendEvent: 'https://{private.aforo.endpointHost}{private.aforo.endpointPath}',
+        AforoMeteringSendEventRetry1: 'https://{private.aforo.endpointHost}{private.aforo.endpointPath}'
     };
     const seen = {};
     for (const dir of Object.values(BUNDLES)) {
@@ -226,7 +226,7 @@ test('JWT revocation: org-service token-status, wired after the tenant check and
     assert.strictEqual(sim.text(sim.descendants(c, 'Verb')[0]), 'GET');
     const headers = sim.descendants(c, 'Header').map((h) => h.attrs.name + '=' + sim.text(h));
     assert.deepStrictEqual(headers, ['X-API-Key={private.aforo.apiKey}'], 'X-API-Key only, no tenant header');
-    assert.strictEqual(sim.text(sim.descendants(c, 'URL')[0]), 'https://{aforo.access.revocationHostPath}');
+    assert.strictEqual(sim.text(sim.descendants(c, 'URL')[0]), 'https://{aforo.access.revocationHost}{aforo.access.revocationPath}');
     const js = access.resources['jsc://aforo-jwt-revocation.js'];
     assert.ok(js.indexOf("'/api/v1/public/gateway/token-status'") !== -1, 'token-status path');
     for (const p of ['AforoJwtRevocationPrepare', 'AforoJwtRevocationCallDecision', 'AforoJwtRevocationDecide']) {

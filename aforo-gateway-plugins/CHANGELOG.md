@@ -4,6 +4,10 @@ This monorepo ships five gateway metering plugins (Kong, Apigee, AWS Lambda, Azu
 
 ## Unreleased
 
+### Apigee 3.1.4: usage events and quota checks reach Aforo
+
+- All five ServiceCallouts in `aforo-access` and `aforo-metering` read `https://{host}{path}` instead of `https://{hostAndPath}`. With one variable, Apigee X sent every call to the bare host (404), so no Apigee event was ever ingested and the quota check never denied. Found and verified on a live Apigee X eval org on 2026-12-03. Details: `apigee/CHANGELOG.md` 3.1.4. organization-service's bundled copies need the same files.
+
 ### Kong 2.8.5: MCP tool failures are metered ERROR; malformed and oversized MCP requests no longer go unbilled
 
 - A malformed MCP request body (not JSON-RPC 2.0) gets 400 with a JSON-RPC error instead of reaching the API unbilled, and a body over 1 MB bills as one `tools/call`, as MuleSoft 3.3.0 does.

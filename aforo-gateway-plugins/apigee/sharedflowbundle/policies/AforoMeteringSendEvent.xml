@@ -26,6 +26,6 @@
             <Property name="io.timeout.millis">2000</Property>
             <Property name="success.codes">1xx,2xx,3xx,4xx</Property>
         </Properties>
-        <URL>https://{private.aforo.endpointHostPath}</URL>
+        <URL>https://{private.aforo.endpointHost}{private.aforo.endpointPath}</URL>
     </HTTPTargetConnection>
 </ServiceCallout>
