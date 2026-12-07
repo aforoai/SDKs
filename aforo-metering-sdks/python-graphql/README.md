@@ -6,8 +6,6 @@ Meter every GraphQL operation with AST-accurate complexity scoring — one Aforo
 
 ## Install
 
-Intended public install:
-
 ```bash
 pip install aforo-graphql-metering
 # integrations (pick what you use):
@@ -17,14 +15,7 @@ pip install "aforo-graphql-metering[ariadne]"
 pip install "aforo-graphql-metering[httpx]"     # faster HTTP flush than stdlib urllib
 ```
 
-**Install `2.0.0` or later. `1.0.0` on PyPI was built from an older copy of this code and lacks the fixes listed in the changelog.** If `2.0.0` is not on PyPI yet, install from source:
-
-```bash
-git clone https://github.com/aforoai/SDKs.git
-cd SDKs/aforo-metering-sdks/python-graphql     # folder holding setup.py
-pip install -e .
-pip install -e ".[strawberry]"            # or [graphene] / [ariadne] / [httpx]
-```
+**Install `2.0.0` or later.** `1.0.0` on PyPI was built from an older copy of this code and lacks the fixes listed in the changelog.
 
 The one required dependency is `graphql-core>=3.2` — the SDK parses the operation document itself to score complexity. Without it, `record()` is a no-op.
 

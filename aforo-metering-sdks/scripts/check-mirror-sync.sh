@@ -10,6 +10,7 @@
 #
 #   scripts/check-mirror-sync.sh                 clone the mirror's main into a temp dir
 #   scripts/check-mirror-sync.sh <mirror-clone>  use an existing clone
+#   MIRROR_SYNCED_SHA=<sha> ...                  compare with <sha> instead of the last sync commit
 #
 # Exit 0 = no mirror-side edits, 1 = mirror-side edits (listed), 2 = cannot tell.
 set -euo pipefail
@@ -25,8 +26,13 @@ else
   git clone -q --filter=blob:none https://github.com/aforoai/SDKs.git "$MIRROR"
 fi
 
-# The sync commits are titled "sync: aforo-metering-sdks@<sha> ...".
-SYNCED=$(git -C "$MIRROR" log --format=%s | grep -oE 'aforo-metering-sdks@[0-9a-f]{7,40}' | head -1 | cut -d@ -f2 || true)
+# The sync commits are titled "sync: aforo-metering-sdks@<sha> ...". The
+# mirror's mirror-sync-guard check sets MIRROR_SYNCED_SHA from a sync PR's title,
+# so the PR is compared with the commit it claims to copy.
+SYNCED="${MIRROR_SYNCED_SHA:-}"
+if [[ -z "$SYNCED" ]]; then
+  SYNCED=$(git -C "$MIRROR" log --format=%s | grep -oE 'aforo-metering-sdks@[0-9a-f]{7,40}' | head -1 | cut -d@ -f2 || true)
+fi
 if [[ -z "$SYNCED" ]]; then
   echo "cannot tell: no 'sync: aforo-metering-sdks@<sha>' commit in the mirror history" >&2
   exit 2
@@ -38,10 +44,17 @@ fi
 
 BASE="$TMP/base"
 mkdir -p "$BASE"
-git -C "$ROOT" archive "$SYNCED" | tar -x -C "$BASE"
+# autocrlf off: on a Windows clone with core.autocrlf=true, archive would emit
+# CRLF and every text file would "differ" from the LF mirror clone.
+git -C "$ROOT" -c core.autocrlf=false archive "$SYNCED" | tar -x -C "$BASE"
 
+# Not synced by design (keep in step with scripts/sync-mirror.sh): build output,
+# and the files this repo keeps for itself. CLAUDE.md is this repo's change-control
+# file; the mirror has its own at its root (aforoai/SDKs #73), so the sync leaves
+# it out (G318).
 EXCLUDES=(-x .git -x .github -x node_modules -x dist -x target -x __pycache__ -x '*.egg-info'
-          -x coverage -x .coverage -x .DS_Store -x PUBLISHING.md -x VERSIONING.md -x .pytest_cache)
+          -x coverage -x .coverage -x .DS_Store -x PUBLISHING.md -x VERSIONING.md -x .pytest_cache
+          -x .venv -x CLAUDE.md)
 status=0
 if ! out=$(diff -rq "${EXCLUDES[@]}" "$BASE" "$MIRROR/aforo-metering-sdks"); then
   echo "SDK files changed in the mirror after the sync from ${SYNCED}:"

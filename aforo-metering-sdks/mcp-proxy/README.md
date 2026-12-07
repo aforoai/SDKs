@@ -10,14 +10,7 @@ A sidecar that meters an MCP server you can't modify. It sits between the client
 npm i -g @aforoai/mcp-proxy
 ```
 
-> **Install `2.0.0` or later. `1.0.0` on npm was built from an older copy of this code and lacks the fixes listed in the changelog.** If `2.0.0` is not on npm yet, install from source:
-> ```bash
-> git clone https://github.com/aforoai/SDKs.git
-> cd SDKs/aforo-metering-sdks/mcp-proxy
-> npm install && npm run build
-> npm link        # exposes the `aforo-mcp-proxy` command on your PATH
-> # or run directly: node dist/bin/aforo-mcp-proxy.js --help
-> ```
+> **Install `2.0.0` or later.** `1.0.0` on npm was built from an older copy of this code and lacks the fixes listed in the changelog.
 
 Requires Node >= 18.
 

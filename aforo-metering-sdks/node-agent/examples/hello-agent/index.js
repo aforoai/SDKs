@@ -96,6 +96,10 @@ async function run() {
     customerId: config.customerId, // the customer billed for the run
     agentId: config.agentId,
     productId: config.productId,
+    // Opt-in: AFORO_SPLIT_TOKENS=true sends one event per token type (Agent Input Tokens /
+    // Agent Output Tokens) with top-level model, provider and tokenType, instead of the
+    // combined Tokens Consumed event. Use it with a rate plan that prices per model.
+    splitTokens: process.env.AFORO_SPLIT_TOKENS === 'true',
     endpoint: config.endpoint,
     // Tighten flush to see events land faster in the demo.
     maxBatchSize: 10,

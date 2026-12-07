@@ -2,6 +2,16 @@
 
 All notable changes to `aforo-agent-metering` are documented here. This project follows [Keep a Changelog](https://keepachangelog.com) and [Semantic Versioning](https://semver.org).
 
+## [1.2.0] - 2026-12-06
+
+### Added (token dimensions)
+- **`record_tokens(agent_id, session_id, model=…, provider=…, input_tokens=…, output_tokens=…, cache_read_tokens=…, cache_write_tokens=…, reasoning_tokens=…)`**: one event per token type above 0, `quantity` = that count, with top-level `model`, `provider` and `tokenType`, so a rate plan can price input and output, and each model, at its own rate. Metric names default to the AI_AGENT templates (`Agent Input Tokens`, …); override with the client's `token_metric_names`. Opt-in: nothing calls it for you.
+- `record_capability` / `record_step` take optional `model` and `provider`, sent top-level when given.
+- `TOKEN_TYPES`, `DEFAULT_TOKEN_METRIC_NAMES`, `normalize_token_type`. The types are disjoint: report each token under exactly one. An unknown token type is left off with a warning and the event is still sent; a `model` over 128 or `provider` over 64 characters likewise.
+
+### Unchanged
+- `record_capability` and `record_step` called as before send exactly the events 1.1.1 sent. Their token counts stay in metadata and are not billable quantities, so `record_tokens` next to them does not count a token twice.
+
 ## [1.1.1] - 2026-11-09
 
 Fixes from the 2026-11-09 SDK review.

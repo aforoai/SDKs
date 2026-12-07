@@ -174,6 +174,17 @@ async def run() -> None:
             execution_duration_ms=step["ms"],
             metadata=step["meta"],
         )
+        # Opt-in: AFORO_RECORD_TOKENS=true also reports the step's tokens as usage, one
+        # event per token type with top-level model, provider and tokenType. Use it with
+        # a rate plan that prices input and output, or each model, at its own rate.
+        if os.environ.get("AFORO_RECORD_TOKENS") == "true":
+            client.record_tokens(
+                cfg.agent_id, session_id,
+                model=os.environ.get("AFORO_MODEL", "claude-sonnet-4-6"),
+                provider=os.environ.get("AFORO_MODEL_PROVIDER", "anthropic"),
+                input_tokens=step["in"], output_tokens=step["out"],
+                customer_id=cfg.customer_id, capability_name=step["cap"],
+            )
         total_in += step["in"]
         total_out += step["out"]
         sys.stdout.write(json.dumps({

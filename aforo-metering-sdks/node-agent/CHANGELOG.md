@@ -2,6 +2,16 @@
 
 All notable changes to `@aforoai/agent-metering` are documented here. This project follows [Keep a Changelog](https://keepachangelog.com) and [Semantic Versioning](https://semver.org).
 
+## [2.2.0] - 2026-12-06
+
+### Added (token dimensions)
+- **`splitTokens: true`** (off by default). `recordTokens()` and steps with tokens send one event per token type instead of one combined `Tokens Consumed` event: `Agent Input Tokens`, `Agent Output Tokens`, and — from the new `cacheReadTokens` / `cacheWriteTokens` / `reasoningTokens` options — `Agent Cache Read Tokens`, `Agent Cache Write Tokens`, `Agent Reasoning Tokens`. Each event carries top-level `model`, `provider` and `tokenType`, so a rate plan can price input and output, and each model, at its own rate. The combined event is not sent in this mode. Metric names: `tokenMetricNames`.
+- `recordUsage()` takes `model`, `provider` and `tokenType` (for example an image unit priced per model).
+- `TOKEN_TYPES` (`INPUT`, `OUTPUT`, `CACHE_READ`, `CACHE_WRITE`, `REASONING`). The types are disjoint: report each token under exactly one. An unknown `tokenType` is left off with a warning and the event is still sent; a `model` over 128 or `provider` over 64 characters likewise.
+
+### Unchanged
+- With `splitTokens` off, every event is what 2.1.1 sent: same metric names, same keys, no `model` / `provider` / `tokenType`.
+
 ## [2.1.1] - 2026-11-09
 
 ### Fixed (SDK review, 2026-11-09)

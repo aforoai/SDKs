@@ -6,22 +6,12 @@ Meter every RPC on a `grpc-java` server without editing your service implementat
 
 ## Install
 
-Intended (once published to Maven Central):
-
 ```xml
 <dependency>
   <groupId>ai.aforo</groupId>
   <artifactId>grpc-metering</artifactId>
   <version>2.1.1</version>
 </dependency>
-```
-
-**Not yet on Maven Central — build from source for now:**
-
-```bash
-git clone https://github.com/aforoai/SDKs.git
-cd SDKs/aforo-metering-sdks/java-grpc
-mvn clean install
 ```
 
 Java 17+. `io.grpc:grpc-api` 1.60+ is a `provided` peer dependency — your application brings its own gRPC version.

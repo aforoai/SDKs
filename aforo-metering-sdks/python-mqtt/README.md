@@ -8,8 +8,6 @@ Meter MQTT client traffic — PUBLISH, SUBSCRIBE, UNSUBSCRIBE, CONNECT, DISCONNE
 
 ## Install
 
-Intended public install:
-
 ```bash
 pip install aforo-mqtt-metering              # core
 pip install "aforo-mqtt-metering[paho]"      # paho-mqtt (sync)
@@ -17,14 +15,7 @@ pip install "aforo-mqtt-metering[aiomqtt]"   # aiomqtt (async)
 pip install "aforo-mqtt-metering[httpx]"     # faster HTTP flush than stdlib urllib
 ```
 
-**Install `2.0.0` or later. `1.0.0` on PyPI was built from an older copy of this code and lacks the fixes listed in the changelog.** If `2.0.0` is not on PyPI yet, install from source:
-
-```bash
-git clone https://github.com/aforoai/SDKs.git
-cd SDKs/aforo-metering-sdks/python-mqtt     # folder holding setup.py
-pip install -e .
-pip install -e ".[paho]"               # or [aiomqtt] / [httpx]
-```
+**Install `2.0.0` or later.** `1.0.0` on PyPI was built from an older copy of this code and lacks the fixes listed in the changelog.
 
 The core package has **no required dependencies** — the MQTT client libraries and HTTP client are optional extras.
 

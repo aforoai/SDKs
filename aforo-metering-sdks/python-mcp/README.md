@@ -6,19 +6,11 @@ Meter MCP (Model Context Protocol) tool calls without rewriting your handlers â€
 
 ## Install
 
-Intended public install:
-
 ```bash
 pip install aforo-mcp-metering
 ```
 
-**Install `2.0.0` or later.** 2.0.0 changes how the billed customer is chosen; see the [changelog](CHANGELOG.md) before upgrading from 1.x. If `2.0.0` is not on PyPI yet, install from source:
-
-```bash
-git clone https://github.com/aforoai/SDKs.git
-cd SDKs/aforo-metering-sdks/python-mcp     # folder holding setup.py
-pip install -e .
-```
+**Install `2.0.0` or later.** 2.0.0 changes how the billed customer is chosen; see the [changelog](CHANGELOG.md) before upgrading from 1.x.
 
 The package depends on `httpx` (one pooled connection per client). The `aiohttp` and `httpx` extras are kept so old install lines still work; they add nothing.
 

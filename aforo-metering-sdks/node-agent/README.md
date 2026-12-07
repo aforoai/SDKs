@@ -2,20 +2,12 @@
 
 Meter an AI agent's runs in Aforo: open a session, record steps, tool calls and tokens, end the session. Events are buffered and sent in batches to the Aforo usage ingestor (`POST https://api.aforo.ai/v1/ingest/batch`, header `X-API-Key`). No runtime dependencies.
 
-**Version:** 2.1.1 · Apache-2.0 · [Changelog](CHANGELOG.md) · [User guide](USER_GUIDE.md)
+**Version:** 2.2.0 · Apache-2.0 · [Changelog](CHANGELOG.md) · [User guide](USER_GUIDE.md)
 
 ## Install
 
 ```bash
 npm i @aforoai/agent-metering
-```
-
-If `2.0.0` is not on npm yet, install from source:
-
-```bash
-git clone https://github.com/aforoai/SDKs.git
-cd SDKs/aforo-metering-sdks/node-agent
-npm install && npm run build && npm pack   # aforoai-agent-metering-2.1.1.tgz
 ```
 
 Requires Node >= 18 (built-in `fetch`). On older Node, pass `fetchImpl`.
@@ -80,6 +72,35 @@ Zero quantities are skipped (never sent). Each event looks like this:
 Tool-call and step events also carry `capabilityName`, `executionStatus`, `executionDurationMs` and `stepNumber`. Both are ints on the ingestor: a `durationMs` that is negative, not finite or over 2147483647 is left off the event (one warning) and the event is still sent.
 
 **Idempotency keys** are deterministic: `<sessionId>:<n>`, where `n` counts the session's events. A retried batch re-sends the same keys, so the ingestor deduplicates it. The generated `sessionId` is a UUID; if you pass your own, it must be unique per run, or a later run's events are treated as duplicates. Each session gets one `traceId` (32 hex chars, generated unless you pass one).
+
+## Tokens per type and per model
+
+Turn this on when your rate plan prices input and output tokens separately, or prices each model at its own rate. It is off by default.
+
+```ts
+const agent = new AforoAgent({ apiKey, customerId, agentId, splitTokens: true });
+const session = agent.startSession({ modelProvider: 'ANTHROPIC', modelName: 'claude-sonnet-4-6' });
+
+await session.recordTokens('claude-sonnet-4-6', 1200, 300, {
+  cacheReadTokens: 8000,   // not part of the 1200
+  cacheWriteTokens: 500,   // not part of the 1200
+  reasoningTokens: 64,     // not part of the 300
+});
+```
+
+| Token type | Metric (default) | `tokenType` |
+|---|---|---|
+| input | `Agent Input Tokens` | `INPUT` |
+| output | `Agent Output Tokens` | `OUTPUT` |
+| cache read | `Agent Cache Read Tokens` | `CACHE_READ` |
+| cache write | `Agent Cache Write Tokens` | `CACHE_WRITE` |
+| reasoning | `Agent Reasoning Tokens` | `REASONING` |
+
+Each event has `quantity` = that count and top-level `model`, `provider`, `tokenType`. The combined `Tokens Consumed` event is not sent in this mode. Rename the metrics with `tokenMetricNames`.
+
+> **Count each token once.** The five types are disjoint. OpenAI reports cached tokens *inside* `prompt_tokens` and reasoning tokens *inside* `completion_tokens`; Anthropic reports cache tokens apart from `input_tokens`. Subtract before you call `recordTokens` where your provider nests them — the SDK does not map provider responses for you.
+
+For a non-token unit priced per model, pass the model on `recordUsage`: `session.recordUsage('Agent Images', 4, { model: 'gpt-image-1', provider: 'OPENAI' })`.
 
 ## Configuration
 

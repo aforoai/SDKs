@@ -6,24 +6,11 @@ Meter WebSocket connections into Aforo — open, close, bytes, frame counts, and
 
 ## Install
 
-Intended public install (once published):
-
 ```bash
 npm i @aforoai/ws-metering ws
 ```
 
-> **Install `2.0.0` or later. `1.0.0` on npm was built from an older copy of this code and lacks the fixes listed in the changelog.** If `2.0.0` is not on npm yet, install from source with the steps below. `ws` (`^8`) is an **optional** peer dependency — needed only if you use `wrapServer`. `trackConnection` works with any compatible socket.
-
-```bash
-# from the SDKs repo root
-cd SDKs/aforo-metering-sdks/node-ws
-npm install
-npm run build          # tsc → dist/
-
-# then, from YOUR app
-npm install /absolute/path/to/aforo-metering-sdks/node-ws
-npm install ws         # only if you use wrapServer
-```
+> **Install `2.0.0` or later.** `1.0.0` on npm was built from an older copy of this code and lacks the fixes listed in the changelog. `ws` (`^8`) is an **optional** peer dependency — needed only if you use `wrapServer`. `trackConnection` works with any compatible socket.
 
 ## Quickstart
 
