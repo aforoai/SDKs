@@ -6,8 +6,6 @@ Track API usage from any Java service and let Aforo handle batching, retry, and 
 
 ## Install
 
-Intended (once published to Maven Central):
-
 ```xml
 <dependency>
   <groupId>ai.aforo</groupId>
@@ -16,15 +14,7 @@ Intended (once published to Maven Central):
 </dependency>
 ```
 
-**Not yet on Maven Central — build from source for now.** Clone the SDK repo and install the artifact into your local `~/.m2`:
-
-```bash
-git clone https://github.com/aforoai/SDKs.git
-cd SDKs/aforo-metering-sdks/java
-mvn clean install
-```
-
-After `mvn install`, the `<dependency>` snippet above resolves from your local `~/.m2`. Java 17+ is required (the SDK uses `java.net.http.HttpClient` and records).
+Java 17+ is required (the SDK uses `java.net.http.HttpClient` and records).
 
 Two host-supplied dependencies are `provided`-scope — you bring your own versions:
 

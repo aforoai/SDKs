@@ -6,24 +6,11 @@ Meter every GraphQL operation — query, mutation, subscription — with AST-der
 
 ## Install
 
-Intended public install (once published):
-
 ```bash
 npm i @aforoai/graphql-metering graphql
 ```
 
-> **Install `2.0.0` or later. `1.0.0` on npm was built from an older copy of this code and lacks the fixes listed in the changelog.** If `2.0.0` is not on npm yet, install from source with the steps below. `graphql` is a peer dependency (`^15 || ^16`), so install it in your app.
-
-```bash
-# from the SDKs repo root
-cd SDKs/aforo-metering-sdks/node-graphql
-npm install
-npm run build          # tsc → dist/
-
-# then, from YOUR app, link the built package
-npm install /absolute/path/to/aforo-metering-sdks/node-graphql
-npm install graphql    # peer dependency, in your app
-```
+> **Install `2.0.0` or later.** `1.0.0` on npm was built from an older copy of this code and lacks the fixes listed in the changelog. `graphql` is a peer dependency (`^15 || ^16`), so install it in your app.
 
 ## Quickstart
 

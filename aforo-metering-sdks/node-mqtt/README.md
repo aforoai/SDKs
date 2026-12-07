@@ -11,27 +11,13 @@ Meter MQTT traffic into Aforo two ways: hook an Aedes broker you operate to mete
 
 ## Install
 
-Intended public install (once published):
-
 ```bash
 npm i @aforoai/mqtt-metering aedes   # broker mode
 # or
 npm i @aforoai/mqtt-metering mqtt    # client mode
 ```
 
-> **Install `2.0.0` or later. `1.0.0` on npm was built from an older copy of this code and lacks the fixes listed in the changelog.** If `2.0.0` is not on npm yet, install from source with the steps below. `aedes` and `mqtt` are **optional** peer dependencies — install only the one your mode needs.
-
-```bash
-# from the SDKs repo root
-cd SDKs/aforo-metering-sdks/node-mqtt
-npm install
-npm run build          # tsc → dist/
-
-# then, from YOUR app
-npm install /absolute/path/to/aforo-metering-sdks/node-mqtt
-npm install aedes      # broker mode, OR:
-npm install mqtt       # client mode
-```
+> **Install `2.0.0` or later.** `1.0.0` on npm was built from an older copy of this code and lacks the fixes listed in the changelog. `aedes` and `mqtt` are **optional** peer dependencies — install only the one your mode needs.
 
 ## Quickstart
 

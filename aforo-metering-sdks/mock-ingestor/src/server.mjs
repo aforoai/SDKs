@@ -58,7 +58,11 @@ export function validateEvent(event, rules) {
       if (spec.maxLength !== undefined && v.length > spec.maxLength) {
         return `${field} must be at most ${spec.maxLength} characters`;
       }
-      if (spec.enum && !spec.enum.includes(v.toUpperCase())) return `${field} is not one of ${spec.enum.join(', ')}`;
+      // "x-unknownValue": "dropped" — the ingestor ignores an unknown value and keeps the
+      // event (tokenType), so the mock accepts it too.
+      if (spec.enum && spec['x-unknownValue'] !== 'dropped' && !spec.enum.includes(v.toUpperCase())) {
+        return `${field} is not one of ${spec.enum.join(', ')}`;
+      }
       if (spec.format === 'date-time' && Number.isNaN(Date.parse(v))) return `${field} must be an ISO-8601 instant`;
     } else if (spec.type === 'number' || spec.type === 'integer') {
       if (typeof v !== 'number' || !Number.isFinite(v)) return `${field} must be a number`;

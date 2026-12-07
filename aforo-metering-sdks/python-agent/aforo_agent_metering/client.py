@@ -43,7 +43,7 @@ from ._transport import (
 )
 from ._transport import policy as _policy
 
-__version__ = "1.1.1"
+__version__ = "1.2.0"
 
 #: Async HTTP call signature accepted by ``post_fn``: (url, headers, body) ->
 #: (status, body_text) or (status, body_text, retry_after_header).
@@ -84,6 +84,42 @@ ExecutionStatus = Literal[
     "BLOCKED",
     "HITL_REQUIRED",
 ]
+
+
+#: The token types the usage ingestor stores (contract/ingest-contract.json). They
+#: are disjoint: cache-read and cache-write tokens are not part of INPUT,
+#: reasoning tokens are not part of OUTPUT. Report each token once.
+TOKEN_TYPES: Tuple[str, ...] = ("INPUT", "OUTPUT", "CACHE_READ", "CACHE_WRITE", "REASONING")
+
+#: Catalog metric name per token type for :meth:`AforoAgentClient.record_tokens`
+#: (the AI_AGENT billable-unit template names). Override with ``token_metric_names``.
+DEFAULT_TOKEN_METRIC_NAMES: Dict[str, str] = {
+    "INPUT": "Agent Input Tokens",
+    "OUTPUT": "Agent Output Tokens",
+    "CACHE_READ": "Agent Cache Read Tokens",
+    "CACHE_WRITE": "Agent Cache Write Tokens",
+    "REASONING": "Agent Reasoning Tokens",
+}
+
+#: Column widths of the ingestor's ``model`` and ``provider`` fields.
+MAX_MODEL_LENGTH = 128
+MAX_PROVIDER_LENGTH = 64
+
+
+def normalize_token_type(value: Any) -> Optional[str]:
+    """Strip + upper-case a token type. Blank or not a string → ``None``. A
+    value that is not one of :data:`TOKEN_TYPES` is logged and → ``None``: the
+    ``tokenType`` key is then left off and the event is still sent."""
+    if not isinstance(value, str):
+        return None
+    token_type = value.strip().upper()
+    if not token_type:
+        return None
+    if token_type not in TOKEN_TYPES:
+        logger.warning("[aforo-agent] %r is not a token type (%s); leaving it off the event",
+                       value, ", ".join(TOKEN_TYPES))
+        return None
+    return token_type
 
 
 def normalize_execution_status(value: Optional[str]) -> Optional[str]:
@@ -375,6 +411,7 @@ class AforoAgentClient:
         compression: str = "gzip",
         http_transport: Any = None,
         transport_options: Optional[Dict[str, Any]] = None,
+        token_metric_names: Optional[Mapping[str, str]] = None,
     ) -> None:
         if not tenant_id:
             raise ValueError("tenant_id is required")
@@ -395,6 +432,12 @@ class AforoAgentClient:
         self.max_retries = max_retries
         self.on_error = on_error or (lambda e: logger.debug("[aforo-agent] %s", e))
         self._range_warned: set = set()
+        # Metric name per token type for record_tokens(); keys are TOKEN_TYPES.
+        self.token_metric_names: Dict[str, str] = dict(DEFAULT_TOKEN_METRIC_NAMES)
+        for key, name in (token_metric_names or {}).items():
+            token_type = normalize_token_type(key)
+            if token_type and isinstance(name, str) and name.strip():
+                self.token_metric_names[token_type] = name.strip()
         via_post_fn = http_transport is None and post_fn is not None
         if via_post_fn:
             http_transport = _PostFnTransport(post_fn)
@@ -451,8 +494,13 @@ class AforoAgentClient:
         metadata: Optional[Dict[str, Any]] = None,
         product_type: Optional[str] = None,
         trace_id: Optional[str] = None,
+        model: Optional[str] = None,
+        provider: Optional[str] = None,
     ) -> None:
         """Record one AI_AGENT capability invocation.
+
+        ``model`` / ``provider`` (optional) are sent as the event's top-level
+        fields; without them the event is exactly what it was before.
 
         ``capability_name`` becomes ``metadata.capability_name`` on the
         wire — that's the key ``ProductTypeEventExtractor`` reads to
@@ -483,6 +531,7 @@ class AforoAgentClient:
             session_id=session_id, input_tokens=input_tokens, output_tokens=output_tokens,
             execution_status=execution_status, execution_duration_ms=execution_duration_ms,
             metadata=metadata, product_type=product_type, trace_id=trace_id,
+            model=model, provider=provider,
         )
 
     def _record_capability(
@@ -499,6 +548,8 @@ class AforoAgentClient:
         metadata: Any,
         product_type: Any,
         trace_id: Any = None,
+        model: Any = None,
+        provider: Any = None,
     ) -> None:
         """``record_capability`` with the customer already chosen (the
         decorator passes "" when its resolver found none: no default)."""
@@ -517,6 +568,8 @@ class AforoAgentClient:
                 extra_metadata=metadata,
                 product_type=product_type,
                 trace_id=trace_id,
+                model=model,
+                provider=provider,
             )
             problem = (("capability_name is required (got blank)" if _blank(capability_name) else None)
                        or self._invalid_reason(event, capability_name) or problem)
@@ -540,8 +593,13 @@ class AforoAgentClient:
         metadata: Optional[Dict[str, Any]] = None,
         product_type: Optional[str] = None,
         trace_id: Optional[str] = None,
+        model: Optional[str] = None,
+        provider: Optional[str] = None,
     ) -> None:
         """Record one step in an agent's reasoning loop.
+
+        ``model`` / ``provider`` (optional) are sent as the event's top-level
+        fields; without them the event is exactly what it was before.
 
         ``step_type`` is free-form (``THOUGHT`` / ``OBSERVATION`` /
         ``TOOL_CALL`` / ``FINAL_ANSWER`` are the common values). Steps
@@ -575,6 +633,8 @@ class AforoAgentClient:
                 extra_metadata=combined_meta,
                 product_type=product_type,
                 trace_id=trace_id,
+                model=model,
+                provider=provider,
             )
             required = None
             if _blank(session_id):
@@ -586,6 +646,85 @@ class AforoAgentClient:
             self._drop_unbuildable(metric, customer, agent_id, session_id, exc)
             return
         self._submit(event, problem)
+
+    def record_tokens(
+        self,
+        agent_id: str,
+        session_id: str,
+        *,
+        model: Optional[str] = None,
+        provider: Optional[str] = None,
+        input_tokens: Any = 0,
+        output_tokens: Any = 0,
+        cache_read_tokens: Any = 0,
+        cache_write_tokens: Any = 0,
+        reasoning_tokens: Any = 0,
+        customer_id: Optional[str] = None,
+        capability_name: Optional[str] = None,
+        metadata: Optional[Dict[str, Any]] = None,
+        product_type: Optional[str] = None,
+        trace_id: Optional[str] = None,
+    ) -> None:
+        """Report one model call's tokens as usage: one event per token type
+        above 0, each with ``quantity`` = that count and top-level ``model``,
+        ``provider`` and ``tokenType``, so a rate plan can price input and
+        output, and each model, at its own rate.
+
+        Opt-in: nothing calls this for you. :meth:`record_capability` and
+        :meth:`record_step` are unchanged (their token counts stay in
+        metadata and are not billable quantities), so calling this next to
+        them does not count a token twice.
+
+        The five counts are disjoint: ``cache_read_tokens`` and
+        ``cache_write_tokens`` are NOT part of ``input_tokens``, and
+        ``reasoning_tokens`` are NOT part of ``output_tokens``. Subtract them
+        first if your provider reports them inside the totals.
+
+        Metric names default to :data:`DEFAULT_TOKEN_METRIC_NAMES`; override
+        with the client's ``token_metric_names``. ``model`` / ``provider``
+        longer than the ingestor's columns (128 / 64) are left off with one
+        WARNING and the events are still sent. Never raises for event content;
+        an invalid event is dropped with reason ``"invalid"`` as in
+        :meth:`record_capability`.
+        """
+        customer = self._customer(customer_id)
+        counts = (
+            ("INPUT", "input_tokens", input_tokens),
+            ("OUTPUT", "output_tokens", output_tokens),
+            ("CACHE_READ", "cache_read_tokens", cache_read_tokens),
+            ("CACHE_WRITE", "cache_write_tokens", cache_write_tokens),
+            ("REASONING", "reasoning_tokens", reasoning_tokens),
+        )
+        for token_type, arg_name, raw in counts:
+            metric = self.token_metric_names[token_type]
+            try:
+                quantity, count_problem = _token_count(arg_name, raw)
+                if quantity == 0 and count_problem is None:
+                    continue  # zero usage is not an event
+                event, problem = self._build_event(
+                    customer_id=customer,
+                    metric_name=metric,
+                    agent_id=agent_id,
+                    session_id=session_id,
+                    capability_name=capability_name,
+                    execution_status=None,
+                    execution_duration_ms=None,
+                    input_tokens=quantity if token_type == "INPUT" else 0,
+                    output_tokens=quantity if token_type == "OUTPUT" else 0,
+                    extra_metadata=metadata,
+                    product_type=product_type,
+                    trace_id=trace_id,
+                    model=model,
+                    provider=provider,
+                    token_type=token_type,
+                )
+                event["quantity"] = quantity
+                required = "session_id is required to record tokens (got blank)" if _blank(session_id) else None
+                problem = count_problem or required or self._invalid_reason(event, capability_name) or problem
+            except Exception as exc:  # never raise into the agent for event content
+                self._drop_unbuildable(metric, customer, agent_id, session_id, exc)
+                continue
+            self._submit(event, problem)
 
     async def flush(self, timeout: Optional[float] = None) -> int:
         """Send everything queued now and wait for it, in a worker thread so
@@ -653,9 +792,14 @@ class AforoAgentClient:
         extra_metadata: Any,
         product_type: Any = None,
         trace_id: Any = None,
+        model: Any = None,
+        provider: Any = None,
+        token_type: Any = None,
     ) -> Tuple[Dict[str, Any], Optional[str]]:
         """The wire event, and why it must not be sent (bad token counts or
-        metadata), else None. Field checks are :meth:`_invalid_reason`'s."""
+        metadata), else None. Field checks are :meth:`_invalid_reason`'s.
+        ``model`` / ``provider`` / ``token_type`` are added top-level only when
+        given, so an event built without them is byte-for-byte what it was."""
         problem: Optional[str] = None
         inp, token_problem = _token_count("input_tokens", input_tokens)
         out, output_problem = _token_count("output_tokens", output_tokens)
@@ -713,6 +857,20 @@ class AforoAgentClient:
         status = normalize_execution_status(execution_status)
         if status is not None:
             event["executionStatus"] = status
+        for field_name, value, limit in (("model", model, MAX_MODEL_LENGTH),
+                                         ("provider", provider, MAX_PROVIDER_LENGTH)):
+            if not isinstance(value, str) or not value.strip():
+                continue
+            text = value.strip()
+            if utf16_length(text) > limit:
+                self._warn_once(field_name,
+                                "[aforo-agent] %s is longer than %d characters; it is left off the event "
+                                "and the event is still sent. Logged once.", field_name, limit)
+                continue
+            event[field_name] = text
+        normalized_type = normalize_token_type(token_type)
+        if normalized_type is not None:
+            event["tokenType"] = normalized_type
         return event, problem
 
     @staticmethod

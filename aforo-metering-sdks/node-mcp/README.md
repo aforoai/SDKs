@@ -10,14 +10,7 @@ Wrap your MCP server's tool handlers so every `tools/call` is metered for billin
 npm i @aforoai/mcp-metering
 ```
 
-> **Install `2.0.0` or later. `1.0.0` on npm was built from an older copy of this code and lacks the fixes listed in the changelog.** If `2.0.0` is not on npm yet, install from source:
-> ```bash
-> git clone https://github.com/aforoai/SDKs.git
-> cd SDKs/aforo-metering-sdks/node-mcp
-> npm install && npm run build
-> npm pack        # produces aforoai-mcp-metering-2.1.1.tgz
-> # then in your MCP server: npm i /path/to/aforoai-mcp-metering-2.1.1.tgz
-> ```
+> **Install `2.0.0` or later.** `1.0.0` on npm was built from an older copy of this code and lacks the fixes listed in the changelog.
 
 Requires Node >= 18 (uses the built-in `fetch` and `AbortSignal.timeout`).
 

@@ -6,21 +6,12 @@ Meter every gRPC call with a server interceptor — one Aforo event per RPC, wit
 
 ## Install
 
-Intended public install:
-
 ```bash
 pip install aforo-grpc-metering
 pip install "aforo-grpc-metering[httpx]"     # or [aiohttp] — faster HTTP flush than stdlib urllib
 ```
 
-**Install `2.0.0` or later. `1.0.0` on PyPI was built from an older copy of this code and lacks the fixes listed in the changelog.** If `2.0.0` is not on PyPI yet, install from source:
-
-```bash
-git clone https://github.com/aforoai/SDKs.git
-cd SDKs/aforo-metering-sdks/python-grpc     # folder holding setup.py
-pip install -e .
-pip install -e ".[httpx]"              # or [aiohttp]
-```
+**Install `2.0.0` or later.** `1.0.0` on PyPI was built from an older copy of this code and lacks the fixes listed in the changelog.
 
 The one required dependency is `grpcio>=1.50`.
 

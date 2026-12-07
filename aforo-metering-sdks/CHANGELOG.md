@@ -5,6 +5,15 @@ released by git tag; their in-code `sdkVersion` constant is bumped here so
 events report the right version. Publishing is a DevOps step — merging to
 `main` does not release anything.
 
+## 2026-12-06 (token dimensions: agent SDKs)
+
+`@aforoai/agent-metering` 2.1.1 → 2.2.0, `aforo-agent-metering` 1.1.1 → 1.2.0.
+Both can now report tokens per token type with top-level `model`, `provider`
+and `tokenType` (opt-in: `splitTokens: true` in Node, `record_tokens()` in
+Python). Default behaviour is unchanged. `contract/ingest-contract.json` gains
+the three optional event fields; the mock ingestor accepts them and, like the
+real ingestor, does not reject an unknown `tokenType`. No other module changes.
+
 ## 2.1.1 — 2026-11-09 (full SDK review: no silent usage loss)
 
 All packages 2.1.0 → 2.1.1 (aforo-agent-metering 1.1.0 → 1.1.1). Patch release:

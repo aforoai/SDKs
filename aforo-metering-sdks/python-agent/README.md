@@ -2,7 +2,7 @@
 
 Meter AI agent runs from Python: record each capability invocation and reasoning step as an `AI_AGENT` usage event, buffered and batched to Aforo. For agent runtimes such as LangChain, LlamaIndex, CrewAI, AutoGen and FastAPI-hosted agents. Python sibling of `@aforoai/agent-metering` (Node).
 
-**Version:** 1.1.1 · [Changelog](CHANGELOG.md) · [User guide](USER_GUIDE.md)
+**Version:** 1.2.0 · [Changelog](CHANGELOG.md) · [User guide](USER_GUIDE.md)
 
 ## Install
 
@@ -79,6 +79,27 @@ The decorator needs to know who to bill. Give it one of:
 With none of these, decorating raises `ValueError`. When you pass a `customer_resolver` and it raises or returns nothing, the call is not sent (reason `invalid`) even if the client has a `default_customer_id`: the default never stands in for a failed lookup. `agent_id` and `session_id` are read from the call's keyword arguments; a call without either is not sent (reason `invalid`) — the ingestor rejects an AI_AGENT event without a session. Before 1.0.0 a missing customer was billed to the `agent_id`, and a missing agent to `"unknown"`.
 
 The decorator times the handler, records one invocation when it finishes, and re-raises whatever the handler raised. Status: returned → `SUCCESS`; `TimeoutError` → `TIMEOUT`; any other exception → `ERROR`; `asyncio.CancelledError` / `KeyboardInterrupt` / `SystemExit` → `CANCELLED`. The handler must be `async def`.
+
+## Tokens per type and per model
+
+Call `record_tokens` when your rate plan prices input and output tokens separately, or prices each model at its own rate. Nothing calls it for you.
+
+```python
+client.record_tokens(
+    agent_id="support-bot", session_id=session_id,
+    model="claude-sonnet-4-6", provider="anthropic",
+    input_tokens=1200, output_tokens=300,
+    cache_read_tokens=8000,   # not part of the 1200
+    cache_write_tokens=500,   # not part of the 1200
+    reasoning_tokens=64,      # not part of the 300
+)
+```
+
+One event per count above 0: `Agent Input Tokens`, `Agent Output Tokens`, `Agent Cache Read Tokens`, `Agent Cache Write Tokens`, `Agent Reasoning Tokens`, each with `quantity` = the count and top-level `model`, `provider`, `tokenType`. Rename them with `AforoAgentClient(token_metric_names={"INPUT": "Prompt tokens"})`.
+
+> **Count each token once.** The five types are disjoint. OpenAI reports cached tokens *inside* `prompt_tokens` and reasoning tokens *inside* `completion_tokens`; Anthropic reports cache tokens apart from `input_tokens`. Subtract before you call `record_tokens` where your provider nests them — the SDK does not map provider responses for you.
+
+`record_capability` and `record_step` are unchanged: their `input_tokens` / `output_tokens` stay in metadata and are not billed quantities. Both accept optional `model=` and `provider=`.
 
 ## Configuration
 

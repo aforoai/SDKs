@@ -48,6 +48,15 @@ export const EXECUTION_STATUSES = [
 export type ExecutionStatus = (typeof EXECUTION_STATUSES)[number];
 
 /**
+ * The token types the usage ingestor stores (contract/ingest-contract.json). They are
+ * disjoint: cache-read and cache-write tokens are not part of INPUT, reasoning tokens are
+ * not part of OUTPUT. Report each token once, under one type.
+ */
+export const TOKEN_TYPES = ['INPUT', 'OUTPUT', 'CACHE_READ', 'CACHE_WRITE', 'REASONING'] as const;
+
+export type TokenType = (typeof TOKEN_TYPES)[number];
+
+/**
  * Catalog metric names the SDK emits. Defaults are the exact names of the
  * default AI_AGENT catalog metrics; override any of them with
  * {@link AforoAgentConfig.metricNames} if your catalog uses different names.
@@ -81,6 +90,27 @@ export const DEFAULT_METRIC_NAMES: Readonly<MetricNames> = Object.freeze({
   activeAgents: 'Active Agents',
 });
 
+/**
+ * Catalog metric names for split mode ({@link AforoAgentConfig.splitTokens}):
+ * one billable unit per token type. Defaults are the AI_AGENT catalog template
+ * names; override with {@link AforoAgentConfig.tokenMetricNames}.
+ */
+export interface TokenMetricNames {
+  inputTokens: string;
+  outputTokens: string;
+  cacheReadTokens: string;
+  cacheWriteTokens: string;
+  reasoningTokens: string;
+}
+
+export const DEFAULT_TOKEN_METRIC_NAMES: Readonly<TokenMetricNames> = Object.freeze({
+  inputTokens: 'Agent Input Tokens',
+  outputTokens: 'Agent Output Tokens',
+  cacheReadTokens: 'Agent Cache Read Tokens',
+  cacheWriteTokens: 'Agent Cache Write Tokens',
+  reasoningTokens: 'Agent Reasoning Tokens',
+});
+
 /** One event exactly as sent inside `{"events":[…]}` to `/v1/ingest/batch`. */
 export interface IngestEvent {
   customerId: string;
@@ -97,6 +127,12 @@ export interface IngestEvent {
   subscriptionId?: string;
   capabilityName?: string;
   executionStatus?: ExecutionStatus;
+  /** The model the usage belongs to, as the provider names it. Sent only when given. */
+  model?: string;
+  /** The model's provider. Sent only when given. */
+  provider?: string;
+  /** Which kind of token `quantity` counts. Sent only when given. */
+  tokenType?: TokenType;
   executionDurationMs?: number;
   stepNumber?: number;
   parentStepId?: string;
@@ -161,6 +197,18 @@ export interface AforoAgentConfig {
   productId?: string;
   /** Override catalog metric names (defaults: {@link DEFAULT_METRIC_NAMES}). */
   metricNames?: Partial<MetricNames>;
+  /**
+   * Report tokens as one event per token type instead of one combined
+   * `Tokens Consumed` event. Default false (unchanged behaviour). When true,
+   * `recordTokens()` and steps with tokens emit `Agent Input Tokens`,
+   * `Agent Output Tokens` (and cache-read / cache-write / reasoning when
+   * given), each with top-level `model`, `provider` and `tokenType`, so a rate
+   * plan can price input and output, and each model, at its own rate. The
+   * combined event is not sent in this mode, so tokens are never counted twice.
+   */
+  splitTokens?: boolean;
+  /** Split mode: override the per-token-type metric names (defaults: {@link DEFAULT_TOKEN_METRIC_NAMES}). */
+  tokenMetricNames?: Partial<TokenMetricNames>;
   /** Max ms an event waits before a timed flush. Default 5000. */
   flushIntervalMs?: number;
   /** Events per request, 1..1000. Default 500. A full batch wakes the sender. */
@@ -239,12 +287,26 @@ export interface RecordStepOptions {
 
 export interface RecordTokensOptions {
   provider?: ModelProvider | string;
+  /**
+   * Split mode only: tokens read from / written to the prompt cache and
+   * reasoning tokens, each NOT included in `inputTokens` / `outputTokens`.
+   * Ignored (with one warning) when `splitTokens` is off.
+   */
+  cacheReadTokens?: number;
+  cacheWriteTokens?: number;
+  reasoningTokens?: number;
   capabilityName?: string;
   metadata?: Record<string, unknown>;
 }
 
 export interface RecordUsageOptions {
   capabilityName?: string;
+  /** Sent as the event's top-level `model` (e.g. for an image or audio unit priced per model). */
+  model?: string;
+  /** Sent as the event's top-level `provider`. */
+  provider?: ModelProvider | string;
+  /** One of {@link TOKEN_TYPES}; an unknown value is left off with a warning and the event is still sent. */
+  tokenType?: TokenType | string;
   executionStatus?: ExecutionStatus | string;
   durationMs?: number;
   metadata?: Record<string, unknown>;
@@ -289,7 +351,7 @@ export interface AgentEventInput {
 
 const DEFAULT_ENDPOINT = 'https://api.aforo.ai/v1/ingest/batch';
 const DEFAULT_PRODUCT_TYPE = 'AI_AGENT';
-const SDK_VERSION = '2.1.1';
+const SDK_VERSION = '2.2.0';
 /** IngestUsageEventRequest @Size limits. */
 const LIMITS = {
   customerId: 64,
@@ -309,6 +371,9 @@ function clip(value: unknown): string {
 
 /** Largest value of a Java int: `executionDurationMs` and `stepNumber` are ints on the ingestor. */
 const MAX_JAVA_INT = 2_147_483_647;
+/** Column widths of the ingestor's `model` and `provider` fields. */
+const MAX_MODEL_LENGTH = 128;
+const MAX_PROVIDER_LENGTH = 64;
 /** IngestUsageEventRequest `@Digits(integer = 14, fraction = 6)` on quantity. */
 const QUANTITY_INTEGER_DIGITS = 14;
 const QUANTITY_FRACTION_DIGITS = 6;
@@ -441,12 +506,22 @@ export class AgentSession {
       this.client.enqueue(this, this.client.metricNames.toolCalls, 1, { ...common, metadata: meta, metadataProblem: problem });
     }
     if (options.inputTokens || options.outputTokens) {
-      this.client.enqueue(this, this.client.metricNames.tokens, (options.inputTokens || 0) + (options.outputTokens || 0), {
-        capabilityName: options.capabilityName,
-        stepNumber,
-        metadata: this.tokenMeta(options.modelName, options.inputTokens, options.outputTokens, undefined, userMeta),
-        metadataProblem: problem,
-      });
+      const tokenMeta = this.tokenMeta(options.modelName, options.inputTokens, options.outputTokens, undefined, userMeta);
+      if (this.client.splitTokens) {
+        this.emitSplit(options.modelName, undefined, { INPUT: options.inputTokens, OUTPUT: options.outputTokens }, {
+          capabilityName: options.capabilityName,
+          stepNumber,
+          metadata: tokenMeta,
+          metadataProblem: problem,
+        });
+      } else {
+        this.client.enqueue(this, this.client.metricNames.tokens, (options.inputTokens || 0) + (options.outputTokens || 0), {
+          capabilityName: options.capabilityName,
+          stepNumber,
+          metadata: tokenMeta,
+          metadataProblem: problem,
+        });
+      }
     }
   }
 
@@ -458,7 +533,14 @@ export class AgentSession {
     return this.recordStep({ ...options, stepKind: 'TOOL_CALL', capabilityName: toolName });
   }
 
-  /** `Tokens Consumed` = input + output (skipped when both are 0). */
+  /**
+   * `Tokens Consumed` = input + output (skipped when both are 0).
+   *
+   * With `splitTokens: true` on the client: one event per token type that is
+   * above 0 (`Agent Input Tokens`, `Agent Output Tokens`, and cache-read /
+   * cache-write / reasoning from `options`), each carrying top-level `model`,
+   * `provider` and `tokenType`; no combined event.
+   */
   async recordTokens(
     model: string | undefined,
     inputTokens: number,
@@ -466,11 +548,61 @@ export class AgentSession {
     options: RecordTokensOptions = {},
   ): Promise<void> {
     const problem = metadataProblem(options.metadata);
+    const metadata = this.tokenMeta(model, inputTokens, outputTokens, options.provider, problem ? {} : options.metadata);
+    const extra = options.cacheReadTokens || options.cacheWriteTokens || options.reasoningTokens;
+    if (this.client.splitTokens) {
+      this.emitSplit(model, options.provider, {
+        INPUT: inputTokens,
+        OUTPUT: outputTokens,
+        CACHE_READ: options.cacheReadTokens,
+        CACHE_WRITE: options.cacheWriteTokens,
+        REASONING: options.reasoningTokens,
+      }, { capabilityName: options.capabilityName, metadata, metadataProblem: problem });
+      return;
+    }
+    if (extra) {
+      this.client.warnOnce('splitTokensOff', 'cacheReadTokens / cacheWriteTokens / reasoningTokens are sent only with '
+        + 'splitTokens: true; they are ignored here. Logged once.');
+    }
     this.client.enqueue(this, this.client.metricNames.tokens, (inputTokens || 0) + (outputTokens || 0), {
       capabilityName: options.capabilityName,
-      metadata: this.tokenMeta(model, inputTokens, outputTokens, options.provider, problem ? {} : options.metadata),
+      metadata,
       metadataProblem: problem,
     });
+  }
+
+  /** Split mode: one event per token type above 0, with top-level model / provider / tokenType. */
+  private emitSplit(
+    model: string | undefined,
+    provider: string | undefined,
+    counts: Partial<Record<TokenType, number | undefined>>,
+    extras: EnqueueExtras,
+  ): void {
+    const names = this.client.tokenMetricNames;
+    const metricFor: Record<TokenType, string> = {
+      INPUT: names.inputTokens,
+      OUTPUT: names.outputTokens,
+      CACHE_READ: names.cacheReadTokens,
+      CACHE_WRITE: names.cacheWriteTokens,
+      REASONING: names.reasoningTokens,
+    };
+    for (const tokenType of TOKEN_TYPES) {
+      const quantity = counts[tokenType] || 0;
+      if (!quantity) continue;
+      this.client.enqueue(this, metricFor[tokenType], quantity, {
+        ...extras,
+        // Each split event carries only its own count, so cost attribution that reads
+        // metadata.input_tokens / output_tokens sees every token once.
+        metadata: {
+          ...extras.metadata,
+          input_tokens: tokenType === 'INPUT' ? quantity : 0,
+          output_tokens: tokenType === 'OUTPUT' ? quantity : 0,
+        },
+        model: model || this.modelName,
+        provider: provider || this.modelProvider,
+        tokenType,
+      });
+    }
   }
 
   /**
@@ -485,6 +617,9 @@ export class AgentSession {
       capabilityName: options.capabilityName,
       executionStatus: options.executionStatus === undefined ? undefined : this.client.normalizeStatus(options.executionStatus),
       durationMs: options.durationMs,
+      model: options.model,
+      provider: options.provider,
+      tokenType: this.client.normalizeTokenType(options.tokenType),
       metadata: metadataProblem(options.metadata) ? {} : (options.metadata || {}),
       metadataProblem: metadataProblem(options.metadata),
     });
@@ -552,6 +687,9 @@ export class AgentSession {
 interface EnqueueExtras {
   capabilityName?: string;
   executionStatus?: ExecutionStatus;
+  model?: string;
+  provider?: string;
+  tokenType?: TokenType;
   durationMs?: number;
   stepNumber?: number;
   parentStepId?: string;
@@ -569,6 +707,9 @@ interface EnqueueExtras {
  */
 export class AforoAgent {
   readonly metricNames: Readonly<MetricNames>;
+  /** True when tokens are reported one event per token type ({@link AforoAgentConfig.splitTokens}). */
+  readonly splitTokens: boolean;
+  readonly tokenMetricNames: Readonly<TokenMetricNames>;
   readonly endpoint: string;
   private readonly core: TransportCore<IngestEvent>;
   private readonly productType: string;
@@ -589,6 +730,8 @@ export class AforoAgent {
     }
     this.productType = normalizeProductType(config.productType) ?? DEFAULT_PRODUCT_TYPE;
     this.metricNames = Object.freeze({ ...DEFAULT_METRIC_NAMES, ...(config.metricNames || {}) });
+    this.splitTokens = config.splitTokens === true;
+    this.tokenMetricNames = Object.freeze({ ...DEFAULT_TOKEN_METRIC_NAMES, ...(config.tokenMetricNames || {}) });
     this.logger = config.logger === undefined ? console : config.logger;
     // The key lives in the core's non-enumerable headers; keep config out of inspect()/JSON too.
     Object.defineProperty(this, 'config', { enumerable: false });
@@ -690,6 +833,9 @@ export class AforoAgent {
       ...(session.subscriptionId ? { subscriptionId: session.subscriptionId } : {}),
       ...(extras.capabilityName && extras.capabilityName.trim() ? { capabilityName: extras.capabilityName.trim() } : {}),
       ...(extras.executionStatus ? { executionStatus: extras.executionStatus } : {}),
+      ...this.textField('model', extras.model, MAX_MODEL_LENGTH),
+      ...this.textField('provider', extras.provider, MAX_PROVIDER_LENGTH),
+      ...(extras.tokenType ? { tokenType: extras.tokenType } : {}),
       ...this.intField('executionDurationMs', extras.durationMs),
       ...this.intField('stepNumber', extras.stepNumber),
       ...(extras.parentStepId ? { parentStepId: extras.parentStepId } : {}),
@@ -716,7 +862,33 @@ export class AforoAgent {
     return {};
   }
 
-  private warnOnce(key: string, message: string): void {
+  /**
+   * `model` / `provider`: trimmed; blank is left off. A value longer than the
+   * ingestor's column is left off with one warning and the event is still sent.
+   */
+  private textField(field: 'model' | 'provider', value: unknown, max: number): Record<string, string> {
+    if (value === undefined || value === null) return {};
+    const text = String(value).trim();
+    if (!text) return {};
+    if (text.length > max) {
+      this.warnOnce(field, `${field} is longer than ${max} characters; it is left off the event and the event is still sent. Logged once.`);
+      return {};
+    }
+    return { [field]: text };
+  }
+
+  /** @internal Trim/upper-case a token type; blank → none; unknown → left off with a warning. */
+  normalizeTokenType(value: unknown): TokenType | undefined {
+    if (value === undefined || value === null) return undefined;
+    const s = String(value).trim().toUpperCase();
+    if (!s) return undefined;
+    if ((TOKEN_TYPES as readonly string[]).includes(s)) return s as TokenType;
+    this.logger?.warn(`[aforo-agent] "${clip(value)}" is not a token type (${TOKEN_TYPES.join(', ')}); leaving it off the event`);
+    return undefined;
+  }
+
+  /** @internal */
+  warnOnce(key: string, message: string): void {
     if (this.warned.has(key)) return;
     this.warned.add(key);
     try {

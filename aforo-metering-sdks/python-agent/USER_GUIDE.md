@@ -1,6 +1,6 @@
 # aforo-agent-metering — User Guide
 
-**Version:** 1.1.1 · **Updated:** 2026-11-09 · **Audience:** Python engineers running an AI agent who need per-capability billing.
+**Version:** 1.2.0 · **Updated:** 2026-12-06 · **Audience:** Python engineers running an AI agent who need per-capability billing.
 
 ## What you'll build
 

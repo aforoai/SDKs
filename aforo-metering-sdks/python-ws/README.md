@@ -6,8 +6,6 @@ Meter WebSocket traffic — connection duration, message counts, and bytes — b
 
 ## Install
 
-Intended public install:
-
 ```bash
 pip install aforo-ws-metering                 # core
 pip install "aforo-ws-metering[websockets]"   # `websockets` library
@@ -15,14 +13,7 @@ pip install "aforo-ws-metering[fastapi]"      # FastAPI / Starlette
 pip install "aforo-ws-metering[httpx]"        # faster HTTP flush than stdlib urllib
 ```
 
-**Install `2.0.0` or later. `1.0.0` on PyPI was built from an older copy of this code and lacks the fixes listed in the changelog.** If `2.0.0` is not on PyPI yet, install from source:
-
-```bash
-git clone https://github.com/aforoai/SDKs.git
-cd SDKs/aforo-metering-sdks/python-ws     # folder holding setup.py
-pip install -e .
-pip install -e ".[fastapi]"          # or [websockets] / [httpx]
-```
+**Install `2.0.0` or later.** `1.0.0` on PyPI was built from an older copy of this code and lacks the fixes listed in the changelog.
 
 The core package has **no required dependencies** — the integration libraries and HTTP client are optional extras.
 

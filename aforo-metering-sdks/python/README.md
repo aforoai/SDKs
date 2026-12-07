@@ -6,8 +6,6 @@ Track API usage events from any Python service and let Aforo handle buffering, b
 
 ## Install
 
-Intended public install:
-
 ```bash
 pip install aforo-metering
 # framework extras (pick what you use):
@@ -16,13 +14,9 @@ pip install "aforo-metering[django]"
 pip install "aforo-metering[flask]"
 ```
 
-**Install `2.0.0` or later. `1.0.0` on PyPI was built from an older copy of this code and lacks the fixes listed in the changelog.** If `2.0.0` is not on PyPI yet, install straight from GitHub:
+**Install `2.0.0` or later.** `1.0.0` on PyPI was built from an older copy of this code and lacks the fixes listed in the changelog.
 
-```bash
-pip install "git+https://github.com/aforoai/SDKs.git#subdirectory=aforo-metering-sdks/python"
-```
-
-Or clone the repo and install this package in editable mode, for local development:
+To work on the SDK itself, clone the repo and install this package in editable mode:
 
 ```bash
 git clone https://github.com/aforoai/SDKs.git

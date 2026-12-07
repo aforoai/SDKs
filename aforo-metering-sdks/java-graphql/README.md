@@ -6,22 +6,12 @@ Meter every GraphQL operation without touching your resolvers. Install one `Inst
 
 ## Install
 
-Intended (once published to Maven Central):
-
 ```xml
 <dependency>
   <groupId>ai.aforo</groupId>
   <artifactId>graphql-metering</artifactId>
   <version>2.1.1</version>
 </dependency>
-```
-
-**Not yet on Maven Central — build from source for now:**
-
-```bash
-git clone https://github.com/aforoai/SDKs.git
-cd SDKs/aforo-metering-sdks/java-graphql
-mvn clean install
 ```
 
 Java 17+. `com.graphql-java:graphql-java` 21+ is a `provided` peer dependency — your application brings its own version.

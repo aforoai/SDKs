@@ -79,6 +79,25 @@
             "HITL_REQUIRED"
           ],
           "derivedFrom": "IngestUsageEventRequest.java executionStatus + SchemaBasedEventValidator FALLBACK_ENUM_FIELD_VALUES"
+        },
+        "model": {
+          "type": "string",
+          "derivedFrom": "IngestUsageEventRequest.java model (no @Size: a value over 128 characters is left off by IngestEventNormalizer, the event is kept)"
+        },
+        "provider": {
+          "type": "string",
+          "derivedFrom": "IngestUsageEventRequest.java provider (no @Size: a value over 64 characters is left off by IngestEventNormalizer, the event is kept)"
+        },
+        "tokenType": {
+          "type": "string",
+          "values": [
+            "INPUT",
+            "OUTPUT",
+            "CACHE_READ",
+            "CACHE_WRITE",
+            "REASONING"
+          ],
+          "derivedFrom": "IngestUsageEventRequest.java tokenType + aforo-common contracts/token-types.json (an unknown value is dropped with a warning by IngestEventNormalizer, never a rejected event)"
         }
       },
       "notes": "Body is an OBJECT {\"events\":[...]}, not a bare array (bare array = /v1/ingest/async-batch shape). Each element is a full IngestUsageEventRequest incl. per-event customerId + idempotencyKey. The gql*/grpc*/ws*/mqtt* protocol fields the transport variants send live on this event DTO (V14) and are optional."
@@ -424,6 +443,23 @@
             "BLOCKED",
             "HITL_REQUIRED"
           ]
+        },
+        "model": {
+          "type": "string"
+        },
+        "provider": {
+          "type": "string"
+        },
+        "tokenType": {
+          "type": "string",
+          "enum": [
+            "INPUT",
+            "OUTPUT",
+            "CACHE_READ",
+            "CACHE_WRITE",
+            "REASONING"
+          ],
+          "x-unknownValue": "dropped"
         },
         "executionDurationMs": {
           "type": "integer"

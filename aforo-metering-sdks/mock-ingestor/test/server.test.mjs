@@ -74,6 +74,20 @@ test('per-event validation follows the contract schema (UTF-16 lengths, required
   assert.ok(body.data.errors.every((e) => e.retryable === false));
 });
 
+test('model, provider and tokenType are accepted; an unknown tokenType does not reject the event', async () => {
+  const res = await post([
+    event(1, { model: 'gpt-4o', provider: 'openai', tokenType: 'INPUT' }),
+    event(2, { model: 'gpt-4o', tokenType: 'PROMPT' }),
+    event(3),
+  ]);
+  assert.equal(res.status, 202);
+  const body = await res.json();
+  assert.equal(body.data.accepted, 3);
+  assert.equal(body.data.failed, 0);
+  const recorded = (await state()).events;
+  assert.equal(recorded.find((e) => e.idempotencyKey === 'k-1').tokenType, 'INPUT');
+});
+
 test('batch over maxEvents is 400', async () => {
   const { maxEvents } = loadContract();
   const big = Array.from({ length: maxEvents + 1 }, (_, i) => event(i));

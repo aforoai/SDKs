@@ -6,22 +6,12 @@ Meter MQTT client traffic — PUBLISH, SUBSCRIBE, CONNECT, DISCONNECT — from a
 
 ## Install
 
-Intended (once published to Maven Central):
-
 ```xml
 <dependency>
   <groupId>ai.aforo</groupId>
   <artifactId>mqtt-metering</artifactId>
   <version>2.1.1</version>
 </dependency>
-```
-
-**Not yet on Maven Central — build from source for now:**
-
-```bash
-git clone https://github.com/aforoai/SDKs.git
-cd SDKs/aforo-metering-sdks/java-mqtt
-mvn clean install
 ```
 
 Java 17+. `org.eclipse.paho:org.eclipse.paho.mqttv5.client` 1.2.5+ is a `provided` peer dependency — your application brings its own. The SDK's API takes raw MQTT primitives, so it works with any Java MQTT client, not only Paho.

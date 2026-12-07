@@ -6,22 +6,12 @@ Meter WebSocket connections, frames, and bytes from any Java WebSocket stack. Ca
 
 ## Install
 
-Intended (once published to Maven Central):
-
 ```xml
 <dependency>
   <groupId>ai.aforo</groupId>
   <artifactId>ws-metering</artifactId>
   <version>2.1.1</version>
 </dependency>
-```
-
-**Not yet on Maven Central — build from source for now:**
-
-```bash
-git clone https://github.com/aforoai/SDKs.git
-cd SDKs/aforo-metering-sdks/java-ws
-mvn clean install
 ```
 
 Java 17+. `jakarta.websocket:jakarta.websocket-api` 2.1+ is a `provided` peer dependency for the Jakarta path — your container supplies it. The SDK itself is framework-agnostic; you can drive it from any WebSocket library.

@@ -6,24 +6,11 @@ Wrap your `@grpc/grpc-js` server handlers and get one Aforo usage event per RPC 
 
 ## Install
 
-Intended public install (once published):
-
 ```bash
 npm i @aforoai/grpc-metering @grpc/grpc-js
 ```
 
-> **Install `2.0.0` or later. `1.0.0` on npm was built from an older copy of this code and lacks the fixes listed in the changelog.** If `2.0.0` is not on npm yet, install from source with the steps below. `@grpc/grpc-js` (`^1.9`) is a peer dependency; install it in your app.
-
-```bash
-# from the SDKs repo root
-cd SDKs/aforo-metering-sdks/node-grpc
-npm install
-npm run build          # tsc → dist/
-
-# then, from YOUR app
-npm install /absolute/path/to/aforo-metering-sdks/node-grpc
-npm install @grpc/grpc-js   # peer dependency, in your app
-```
+> **Install `2.0.0` or later.** `1.0.0` on npm was built from an older copy of this code and lacks the fixes listed in the changelog. `@grpc/grpc-js` (`^1.9`) is a peer dependency; install it in your app.
 
 ## Quickstart
 
