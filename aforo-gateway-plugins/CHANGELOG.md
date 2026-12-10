@@ -4,6 +4,16 @@ This monorepo ships five gateway metering plugins (Kong, Apigee, AWS Lambda, Azu
 
 ## Unreleased
 
+### Kong 2.8.6: an API key works only on its products; `Retry-After` is the real wait
+
+- **Per-key check.** A key-auth credential Aforo tagged `aforo-product-{productId}` is refused **403** `{"message":"This API key does not grant access to this API"}` on a product whose aforo-metering plugin is tagged for other products only: not billed, no quota check. Before, any key of a customer worked on every product the customer bought (one Kong consumer per customer, one `acl` group per product). MuleSoft and Apigee already check per key. Untagged keys, untagged plugins and JWT callers behave as before; no schema change. Takes effect for keys organization-service pushes once it tags them (changed alongside).
+- **`Retry-After`** on a pre-flight `DENY` is the time until the limit resets (days for a monthly limit), not capped at 60 s; the `DENY` cache is still capped at 60 s. Details: `kong/CHANGELOG.md` 2.8.6.
+
+### Kong 2.8.6: a hard limit holds exactly under load (#21)
+
+- The quota check asks the usage-ingestor to hold a batch of calls (`preflight_quota_batch`, default 10) and serves each answer at most the `heldCalls` it returns, instead of reusing an `ALLOW` for 1 s while only one call was held. The 9 December 2026 AWS load test let more calls than a 300-call hard limit through; with a 1 ms cache exactly 300. Needs usage-ingestor #168 (deployed) for `heldCalls`; with an older ingestor the plugin caches by time as before. Details: `kong/CHANGELOG.md` 2.8.6.
+- AWS Lambda 2.9.0 (the same change for the Lambda metering proxy, `PREFLIGHT_QUOTA_BATCH`) is not in this sync.
+
 ### Apigee 3.1.4: usage events and quota checks reach Aforo
 
 - All five ServiceCallouts in `aforo-access` and `aforo-metering` read `https://{host}{path}` instead of `https://{hostAndPath}`. With one variable, Apigee X sent every call to the bare host (404), so no Apigee event was ever ingested and the quota check never denied. Found and verified on a live Apigee X eval org on 2026-12-03. Details: `apigee/CHANGELOG.md` 3.1.4. organization-service's bundled copies need the same files.

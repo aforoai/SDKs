@@ -1,11 +1,11 @@
-# MuleSoft policy 3.3.0 — live contract checklist
+# MuleSoft policy 3.4.0 — live contract checklist
 
 `dataweave.test.cjs` runs the policy's DataWeave under the DataWeave CLI, `flow.test.cjs` runs delivery scenarios on those scripts with a stand-in store and ingestor, and `policy.test.cjs` checks the template's structure. None runs a Mule runtime: custom policies need the Enterprise runtime with API Gateway. Run this checklist on a **test API instance** before rolling 3.0.0 out, and after any runtime upgrade.
 
 ## Setup
 
 - A test API instance (a basic-endpoint proxy is enough) whose upstream echoes the request headers and can be told which response headers and status to return, e.g. a small mock that answers `X-Aforo-*` headers from query parameters.
-- `aforo-metering` 3.3.0 applied with `aforo-endpoint`, `aforo-api-key` (scope `usage:ingest`), `aforo-tenant-id` and `aforo-product-id` for a test product; `quota-enabled: true`.
+- `aforo-metering` 3.4.0 applied with `aforo-endpoint`, `aforo-api-key` (scope `usage:ingest`), `aforo-tenant-id` and `aforo-product-id` for a test product; `quota-enabled: true`.
 - Keys from Aforo: `KEY` (subscribed to the product), `KEY_OTHER` (active, another product), `KEY_NONE` (active, `productIds: []`), `KEY_REVOKED`, and for an AI_AGENT / MCP product an agent client secret (48 lowercase hex).
 - Access to the tenant's ingested events in Aforo and to the runtime's log.
 
@@ -49,6 +49,12 @@
 | 23 | MCP_SERVER, body with `params._meta.agent_id: spoof` | `agentId` is not `spoof` |
 | 23a | MCP_SERVER, bodies `{"method":"tools/call","params":{"name":"t"}}` (no `jsonrpc`), `{"jsonrpc":"2.0","id":1,"method":"tools/list","method":"tools/call","params":{"name":"t"}}`, `{"jsonrpc":` and an empty body, each with `KEY` | 400, `Content-Type: application/json`, body `{"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"Invalid Request"}}` (-32700 `Parse error` for the last two); the upstream not called; no event; one WARN `MCP request refused with 400` per minute. Without a key: 401 |
 | 23b | MCP_SERVER, `tools/call` sent chunked (`curl -H "Transfer-Encoding: chunked" --data-binary @call.json`) | the API answers normally; exactly one MCP_SERVER event with `toolName: unknown` and the tool-call metric, as for a call over 1 MiB; a customer at a hard limit gets 429; WARN `MCP request body not read (the request has Transfer-Encoding and no declared length)`; a second chunked call within 60 s logs that line at DEBUG only |
+| 23c | MCP_SERVER, `tools/call` with `"id":1`; the upstream answers 200, `Content-Type: application/json`, with `Content-Length`, body `{"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":"invalid number"}],"isError":true}}` | one event, `executionStatus` ERROR, `statusCode` 200. **The client gets the upstream's answer byte for byte**: same body (compare `sha256sum` of the body fetched through the gateway and straight from the upstream), same `Content-Length` and `Content-Type` |
+| 23d | as 23c, answers `{"jsonrpc":"2.0","id":1,"error":{"code":-32602,"message":"bad"}}`, then `-32001`, then `{"jsonrpc":"2.0","id":1,"result":{"content":[]}}` | ERROR, then TIMEOUT, then SUCCESS |
+| 23e | MCP_SERVER, batch of `tools/call` id 1 and id 2; the upstream answers `[{"jsonrpc":"2.0","id":2,"result":{"isError":true}},{"jsonrpc":"2.0","id":1,"result":{}}]` with `Content-Length` | 2 events: the first (id 1) SUCCESS, the second (id 2) ERROR |
+| 23f | MCP_SERVER, the upstream answers `Content-Type: text/event-stream` with `Content-Length`, body `event: message` / `data: {"jsonrpc":"2.0","id":1,"result":{"isError":true}}` / blank line | ERROR; the client gets the same bytes |
+| 23g | MCP_SERVER, the upstream streams a chunked SSE answer (a progress notification, 3 s pause, then the result with `"isError": true`) | the client sees the progress notification before the result (**the answer still streams**); the event keeps the HTTP outcome (SUCCESS); at DEBUG `MCP tool answer not read (the answer has Transfer-Encoding and no declared length)` or `(the answer has no usable Content-Length)` |
+| 23h | MCP_SERVER, answers with `Content-Encoding: gzip`, then one over 1 MiB, then a 500 whose body has `"isError": false` | gzip and over 1 MiB: SUCCESS (HTTP outcome), and the client gets the gzip bytes and the large body intact; the 500: ERROR. No `could not read the MCP tool answer` WARN in any of 23c-23h |
 | 24 | `metric-mappings` `[{"pathPattern":"^/v1/search","metricName":"searches"}]`, call `/v1/search?q=x` | `metricName` searches; quota checked for searches |
 
 ## Delivery

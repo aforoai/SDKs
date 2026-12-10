@@ -1326,6 +1326,1496 @@
           "X-Aforo-Metric": "tool_x"
         }
       }
+    },
+    {
+      "name": "MCP tool outcome: result.isError true is ERROR; statusCode stays 200",
+      "vars": {
+        "aforoReq": {
+          "plan": {
+            "productType": "MCP_SERVER",
+            "tools": true,
+            "plain": false,
+            "calls": [
+              {
+                "toolName": "send_sms",
+                "id": 1
+              }
+            ],
+            "otherMessages": 0,
+            "metric": "api_calls",
+            "toolMetric": "mcp_server.tool_invocations",
+            "quotaMetric": "mcp_server.tool_invocations"
+          },
+          "method": "POST",
+          "path": "/mcp"
+        },
+        "aforoAnswerText": "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"invalid number\"}],\"isError\":true}}",
+        "aforoCfg": {
+          "productType": "MCP_SERVER"
+        }
+      },
+      "attributes": {
+        "headers": {
+          "content-type": "application/json"
+        }
+      },
+      "expect": {
+        "events.#length": 1,
+        "events.0.executionStatus": "ERROR",
+        "events.0.statusCode": 200,
+        "events.0.metadata.status_code": 200,
+        "events.0.toolName": "send_sms",
+        "events.0.quantity": 1,
+        "payload.#json.events.0.executionStatus": "ERROR"
+      }
+    },
+    {
+      "name": "MCP tool outcome: a JSON-RPC error object is ERROR",
+      "vars": {
+        "aforoReq": {
+          "plan": {
+            "productType": "MCP_SERVER",
+            "tools": true,
+            "plain": false,
+            "calls": [
+              {
+                "toolName": "send_sms",
+                "id": 1
+              }
+            ],
+            "otherMessages": 0,
+            "metric": "api_calls",
+            "toolMetric": "mcp_server.tool_invocations",
+            "quotaMetric": "mcp_server.tool_invocations"
+          },
+          "method": "POST",
+          "path": "/mcp"
+        },
+        "aforoAnswerText": "{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32602,\"message\":\"Invalid params\"}}",
+        "aforoCfg": {
+          "productType": "MCP_SERVER"
+        }
+      },
+      "attributes": {
+        "headers": {
+          "content-type": "application/json"
+        }
+      },
+      "expect": {
+        "events.#length": 1,
+        "events.0.executionStatus": "ERROR"
+      }
+    },
+    {
+      "name": "MCP tool outcome: error code -32001 (request timeout) is TIMEOUT",
+      "vars": {
+        "aforoReq": {
+          "plan": {
+            "productType": "MCP_SERVER",
+            "tools": true,
+            "plain": false,
+            "calls": [
+              {
+                "toolName": "send_sms",
+                "id": 1
+              }
+            ],
+            "otherMessages": 0,
+            "metric": "api_calls",
+            "toolMetric": "mcp_server.tool_invocations",
+            "quotaMetric": "mcp_server.tool_invocations"
+          },
+          "method": "POST",
+          "path": "/mcp"
+        },
+        "aforoAnswerText": "{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32001,\"message\":\"Request timed out\"}}",
+        "aforoCfg": {
+          "productType": "MCP_SERVER"
+        }
+      },
+      "attributes": {
+        "headers": {
+          "content-type": "application/json"
+        }
+      },
+      "expect": {
+        "events.#length": 1,
+        "events.0.executionStatus": "TIMEOUT"
+      }
+    },
+    {
+      "name": "MCP tool outcome: error code \"-32001\" as a string is TIMEOUT too",
+      "vars": {
+        "aforoReq": {
+          "plan": {
+            "productType": "MCP_SERVER",
+            "tools": true,
+            "plain": false,
+            "calls": [
+              {
+                "toolName": "send_sms",
+                "id": 1
+              }
+            ],
+            "otherMessages": 0,
+            "metric": "api_calls",
+            "toolMetric": "mcp_server.tool_invocations",
+            "quotaMetric": "mcp_server.tool_invocations"
+          },
+          "method": "POST",
+          "path": "/mcp"
+        },
+        "aforoAnswerText": "{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":\"-32001\",\"message\":\"t\"}}",
+        "aforoCfg": {
+          "productType": "MCP_SERVER"
+        }
+      },
+      "attributes": {
+        "headers": {
+          "content-type": "application/json"
+        }
+      },
+      "expect": {
+        "events.#length": 1,
+        "events.0.executionStatus": "TIMEOUT"
+      }
+    },
+    {
+      "name": "MCP tool outcome: an error object without a code is ERROR",
+      "vars": {
+        "aforoReq": {
+          "plan": {
+            "productType": "MCP_SERVER",
+            "tools": true,
+            "plain": false,
+            "calls": [
+              {
+                "toolName": "send_sms",
+                "id": 1
+              }
+            ],
+            "otherMessages": 0,
+            "metric": "api_calls",
+            "toolMetric": "mcp_server.tool_invocations",
+            "quotaMetric": "mcp_server.tool_invocations"
+          },
+          "method": "POST",
+          "path": "/mcp"
+        },
+        "aforoAnswerText": "{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"message\":\"failed\"}}",
+        "aforoCfg": {
+          "productType": "MCP_SERVER"
+        }
+      },
+      "attributes": {
+        "headers": {
+          "content-type": "application/json"
+        }
+      },
+      "expect": {
+        "events.#length": 1,
+        "events.0.executionStatus": "ERROR"
+      }
+    },
+    {
+      "name": "MCP tool outcome: result.isError false is SUCCESS",
+      "vars": {
+        "aforoReq": {
+          "plan": {
+            "productType": "MCP_SERVER",
+            "tools": true,
+            "plain": false,
+            "calls": [
+              {
+                "toolName": "send_sms",
+                "id": 1
+              }
+            ],
+            "otherMessages": 0,
+            "metric": "api_calls",
+            "toolMetric": "mcp_server.tool_invocations",
+            "quotaMetric": "mcp_server.tool_invocations"
+          },
+          "method": "POST",
+          "path": "/mcp"
+        },
+        "aforoAnswerText": "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"content\":[],\"isError\":false}}",
+        "aforoCfg": {
+          "productType": "MCP_SERVER",
+          "statusOutcomes": {
+            "200": "PARTIAL"
+          }
+        }
+      },
+      "attributes": {
+        "headers": {
+          "content-type": "application/json"
+        }
+      },
+      "expect": {
+        "events.#length": 1,
+        "events.0.executionStatus": "SUCCESS"
+      }
+    },
+    {
+      "name": "MCP tool outcome: a result without isError is SUCCESS",
+      "vars": {
+        "aforoReq": {
+          "plan": {
+            "productType": "MCP_SERVER",
+            "tools": true,
+            "plain": false,
+            "calls": [
+              {
+                "toolName": "send_sms",
+                "id": 1
+              }
+            ],
+            "otherMessages": 0,
+            "metric": "api_calls",
+            "toolMetric": "mcp_server.tool_invocations",
+            "quotaMetric": "mcp_server.tool_invocations"
+          },
+          "method": "POST",
+          "path": "/mcp"
+        },
+        "aforoAnswerText": "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"sent\"}]}}",
+        "aforoCfg": {
+          "productType": "MCP_SERVER",
+          "statusOutcomes": {
+            "200": "PARTIAL"
+          }
+        }
+      },
+      "attributes": {
+        "headers": {
+          "content-type": "application/json"
+        }
+      },
+      "expect": {
+        "events.#length": 1,
+        "events.0.executionStatus": "SUCCESS"
+      }
+    },
+    {
+      "name": "MCP tool outcome: a null result is a result: SUCCESS",
+      "vars": {
+        "aforoReq": {
+          "plan": {
+            "productType": "MCP_SERVER",
+            "tools": true,
+            "plain": false,
+            "calls": [
+              {
+                "toolName": "send_sms",
+                "id": 1
+              }
+            ],
+            "otherMessages": 0,
+            "metric": "api_calls",
+            "toolMetric": "mcp_server.tool_invocations",
+            "quotaMetric": "mcp_server.tool_invocations"
+          },
+          "method": "POST",
+          "path": "/mcp"
+        },
+        "aforoAnswerText": "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":null}",
+        "aforoCfg": {
+          "productType": "MCP_SERVER",
+          "statusOutcomes": {
+            "200": "PARTIAL"
+          }
+        }
+      },
+      "attributes": {
+        "headers": {
+          "content-type": "application/json"
+        }
+      },
+      "expect": {
+        "events.#length": 1,
+        "events.0.executionStatus": "SUCCESS"
+      }
+    },
+    {
+      "name": "MCP tool outcome: isError given twice, one of them true, is ERROR",
+      "vars": {
+        "aforoReq": {
+          "plan": {
+            "productType": "MCP_SERVER",
+            "tools": true,
+            "plain": false,
+            "calls": [
+              {
+                "toolName": "send_sms",
+                "id": 1
+              }
+            ],
+            "otherMessages": 0,
+            "metric": "api_calls",
+            "toolMetric": "mcp_server.tool_invocations",
+            "quotaMetric": "mcp_server.tool_invocations"
+          },
+          "method": "POST",
+          "path": "/mcp"
+        },
+        "aforoAnswerText": "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"isError\":false,\"isError\":true}}",
+        "aforoCfg": {
+          "productType": "MCP_SERVER"
+        }
+      },
+      "attributes": {
+        "headers": {
+          "content-type": "application/json"
+        }
+      },
+      "expect": {
+        "events.#length": 1,
+        "events.0.executionStatus": "ERROR"
+      }
+    },
+    {
+      "name": "MCP tool outcome: isError \"true\" as a string is not true: SUCCESS",
+      "vars": {
+        "aforoReq": {
+          "plan": {
+            "productType": "MCP_SERVER",
+            "tools": true,
+            "plain": false,
+            "calls": [
+              {
+                "toolName": "send_sms",
+                "id": 1
+              }
+            ],
+            "otherMessages": 0,
+            "metric": "api_calls",
+            "toolMetric": "mcp_server.tool_invocations",
+            "quotaMetric": "mcp_server.tool_invocations"
+          },
+          "method": "POST",
+          "path": "/mcp"
+        },
+        "aforoAnswerText": "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"isError\":\"true\"}}",
+        "aforoCfg": {
+          "productType": "MCP_SERVER",
+          "statusOutcomes": {
+            "200": "PARTIAL"
+          }
+        }
+      },
+      "attributes": {
+        "headers": {
+          "content-type": "application/json"
+        }
+      },
+      "expect": {
+        "events.#length": 1,
+        "events.0.executionStatus": "SUCCESS"
+      }
+    },
+    {
+      "name": "MCP tool outcome: an error that is not an object is not an answer: the HTTP status decides",
+      "vars": {
+        "aforoReq": {
+          "plan": {
+            "productType": "MCP_SERVER",
+            "tools": true,
+            "plain": false,
+            "calls": [
+              {
+                "toolName": "send_sms",
+                "id": 1
+              }
+            ],
+            "otherMessages": 0,
+            "metric": "api_calls",
+            "toolMetric": "mcp_server.tool_invocations",
+            "quotaMetric": "mcp_server.tool_invocations"
+          },
+          "method": "POST",
+          "path": "/mcp"
+        },
+        "aforoAnswerText": "{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":\"failed\"}",
+        "aforoCfg": {
+          "productType": "MCP_SERVER",
+          "statusOutcomes": {
+            "200": "PARTIAL"
+          }
+        }
+      },
+      "attributes": {
+        "headers": {
+          "content-type": "application/json"
+        }
+      },
+      "expect": {
+        "events.#length": 1,
+        "events.0.executionStatus": "PARTIAL"
+      }
+    },
+    {
+      "name": "MCP tool outcome: a message with id and isError but no jsonrpc still counts (as Kong)",
+      "vars": {
+        "aforoReq": {
+          "plan": {
+            "productType": "MCP_SERVER",
+            "tools": true,
+            "plain": false,
+            "calls": [
+              {
+                "toolName": "send_sms",
+                "id": 1
+              }
+            ],
+            "otherMessages": 0,
+            "metric": "api_calls",
+            "toolMetric": "mcp_server.tool_invocations",
+            "quotaMetric": "mcp_server.tool_invocations"
+          },
+          "method": "POST",
+          "path": "/mcp"
+        },
+        "aforoAnswerText": "{\"id\":1,\"result\":{\"isError\":true}}",
+        "aforoCfg": {
+          "productType": "MCP_SERVER"
+        }
+      },
+      "attributes": {
+        "headers": {
+          "content-type": "application/json"
+        }
+      },
+      "expect": {
+        "events.#length": 1,
+        "events.0.executionStatus": "ERROR"
+      }
+    },
+    {
+      "name": "MCP tool outcome: SSE: an answer with isError is ERROR",
+      "vars": {
+        "aforoReq": {
+          "plan": {
+            "productType": "MCP_SERVER",
+            "tools": true,
+            "plain": false,
+            "calls": [
+              {
+                "toolName": "send_sms",
+                "id": 1
+              }
+            ],
+            "otherMessages": 0,
+            "metric": "api_calls",
+            "toolMetric": "mcp_server.tool_invocations",
+            "quotaMetric": "mcp_server.tool_invocations"
+          },
+          "method": "POST",
+          "path": "/mcp"
+        },
+        "aforoAnswerText": "event: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"invalid number\"}],\"isError\":true}}\n\n",
+        "aforoCfg": {
+          "productType": "MCP_SERVER"
+        }
+      },
+      "attributes": {
+        "headers": {
+          "content-type": "text/event-stream"
+        }
+      },
+      "expect": {
+        "events.#length": 1,
+        "events.0.executionStatus": "ERROR"
+      }
+    },
+    {
+      "name": "MCP tool outcome: SSE: a progress notification, then the answer (CRLF lines, id and retry fields, a comment)",
+      "vars": {
+        "aforoReq": {
+          "plan": {
+            "productType": "MCP_SERVER",
+            "tools": true,
+            "plain": false,
+            "calls": [
+              {
+                "toolName": "send_sms",
+                "id": 1
+              }
+            ],
+            "otherMessages": 0,
+            "metric": "api_calls",
+            "toolMetric": "mcp_server.tool_invocations",
+            "quotaMetric": "mcp_server.tool_invocations"
+          },
+          "method": "POST",
+          "path": "/mcp"
+        },
+        "aforoAnswerText": "retry: 1000\r\n: keep-alive\r\nid: 7\r\nevent: message\r\ndata: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\",\"params\":{\"progress\":1}}\r\n\r\nevent: message\r\ndata: {\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32603,\"message\":\"boom\"}}\r\n\r\n",
+        "aforoCfg": {
+          "productType": "MCP_SERVER"
+        }
+      },
+      "attributes": {
+        "headers": {
+          "content-type": "text/event-stream"
+        }
+      },
+      "expect": {
+        "events.#length": 1,
+        "events.0.executionStatus": "ERROR"
+      }
+    },
+    {
+      "name": "MCP tool outcome: SSE: an event's data lines are joined into one JSON value",
+      "vars": {
+        "aforoReq": {
+          "plan": {
+            "productType": "MCP_SERVER",
+            "tools": true,
+            "plain": false,
+            "calls": [
+              {
+                "toolName": "send_sms",
+                "id": 1
+              }
+            ],
+            "otherMessages": 0,
+            "metric": "api_calls",
+            "toolMetric": "mcp_server.tool_invocations",
+            "quotaMetric": "mcp_server.tool_invocations"
+          },
+          "method": "POST",
+          "path": "/mcp"
+        },
+        "aforoAnswerText": "data: {\"jsonrpc\":\"2.0\",\ndata: \"id\":1,\ndata:\"result\":{\"isError\":true}}\n\n",
+        "aforoCfg": {
+          "productType": "MCP_SERVER"
+        }
+      },
+      "attributes": {
+        "headers": {
+          "content-type": "text/event-stream"
+        }
+      },
+      "expect": {
+        "events.#length": 1,
+        "events.0.executionStatus": "ERROR"
+      }
+    },
+    {
+      "name": "MCP tool outcome: SSE: an event that is not JSON is skipped and the next one counts",
+      "vars": {
+        "aforoReq": {
+          "plan": {
+            "productType": "MCP_SERVER",
+            "tools": true,
+            "plain": false,
+            "calls": [
+              {
+                "toolName": "send_sms",
+                "id": 1
+              }
+            ],
+            "otherMessages": 0,
+            "metric": "api_calls",
+            "toolMetric": "mcp_server.tool_invocations",
+            "quotaMetric": "mcp_server.tool_invocations"
+          },
+          "method": "POST",
+          "path": "/mcp"
+        },
+        "aforoAnswerText": "data: not json\n\ndata: {\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32001,\"message\":\"t\"}}",
+        "aforoCfg": {
+          "productType": "MCP_SERVER"
+        }
+      },
+      "attributes": {
+        "headers": {
+          "content-type": "text/event-stream"
+        }
+      },
+      "expect": {
+        "events.#length": 1,
+        "events.0.executionStatus": "TIMEOUT"
+      }
+    },
+    {
+      "name": "MCP tool outcome: SSE: the content type is matched case-insensitively, with parameters",
+      "vars": {
+        "aforoReq": {
+          "plan": {
+            "productType": "MCP_SERVER",
+            "tools": true,
+            "plain": false,
+            "calls": [
+              {
+                "toolName": "send_sms",
+                "id": 1
+              }
+            ],
+            "otherMessages": 0,
+            "metric": "api_calls",
+            "toolMetric": "mcp_server.tool_invocations",
+            "quotaMetric": "mcp_server.tool_invocations"
+          },
+          "method": "POST",
+          "path": "/mcp"
+        },
+        "aforoAnswerText": "data: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"isError\":true}}\n\n",
+        "aforoCfg": {
+          "productType": "MCP_SERVER"
+        }
+      },
+      "attributes": {
+        "headers": {
+          "content-type": "Text/Event-Stream; charset=utf-8"
+        }
+      },
+      "expect": {
+        "events.#length": 1,
+        "events.0.executionStatus": "ERROR"
+      }
+    },
+    {
+      "name": "MCP tool outcome: SSE: an isError answer only in a notification without id does not count",
+      "vars": {
+        "aforoReq": {
+          "plan": {
+            "productType": "MCP_SERVER",
+            "tools": true,
+            "plain": false,
+            "calls": [
+              {
+                "toolName": "send_sms",
+                "id": 1
+              }
+            ],
+            "otherMessages": 0,
+            "metric": "api_calls",
+            "toolMetric": "mcp_server.tool_invocations",
+            "quotaMetric": "mcp_server.tool_invocations"
+          },
+          "method": "POST",
+          "path": "/mcp"
+        },
+        "aforoAnswerText": "data: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/message\",\"params\":{\"isError\":true}}\n\n",
+        "aforoCfg": {
+          "productType": "MCP_SERVER",
+          "statusOutcomes": {
+            "200": "PARTIAL"
+          }
+        }
+      },
+      "attributes": {
+        "headers": {
+          "content-type": "text/event-stream"
+        }
+      },
+      "expect": {
+        "events.#length": 1,
+        "events.0.executionStatus": "PARTIAL"
+      }
+    },
+    {
+      "name": "MCP tool outcome: an SSE body sent as application/json is not JSON: the HTTP status decides",
+      "vars": {
+        "aforoReq": {
+          "plan": {
+            "productType": "MCP_SERVER",
+            "tools": true,
+            "plain": false,
+            "calls": [
+              {
+                "toolName": "send_sms",
+                "id": 1
+              }
+            ],
+            "otherMessages": 0,
+            "metric": "api_calls",
+            "toolMetric": "mcp_server.tool_invocations",
+            "quotaMetric": "mcp_server.tool_invocations"
+          },
+          "method": "POST",
+          "path": "/mcp"
+        },
+        "aforoAnswerText": "data: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"isError\":true}}\n\n",
+        "aforoCfg": {
+          "productType": "MCP_SERVER",
+          "statusOutcomes": {
+            "200": "PARTIAL"
+          }
+        }
+      },
+      "attributes": {
+        "headers": {
+          "content-type": "application/json"
+        }
+      },
+      "expect": {
+        "events.#length": 1,
+        "events.0.executionStatus": "PARTIAL"
+      }
+    },
+    {
+      "name": "MCP tool outcome: batch of two calls, one failing: each takes the answer with its id, in any order",
+      "vars": {
+        "aforoReq": {
+          "plan": {
+            "productType": "MCP_SERVER",
+            "tools": true,
+            "plain": false,
+            "calls": [
+              {
+                "toolName": "send_sms",
+                "id": 1
+              },
+              {
+                "toolName": "lookup",
+                "id": 2
+              }
+            ],
+            "otherMessages": 0,
+            "metric": "api_calls",
+            "toolMetric": "mcp_server.tool_invocations",
+            "quotaMetric": "mcp_server.tool_invocations"
+          },
+          "method": "POST",
+          "path": "/mcp"
+        },
+        "aforoAnswerText": "[{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"content\":[],\"isError\":true}},{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"content\":[]}}]",
+        "aforoCfg": {
+          "productType": "MCP_SERVER",
+          "statusOutcomes": {
+            "200": "PARTIAL"
+          }
+        }
+      },
+      "attributes": {
+        "headers": {
+          "content-type": "application/json"
+        }
+      },
+      "expect": {
+        "events.#length": 2,
+        "events.0.toolName": "send_sms",
+        "events.0.executionStatus": "SUCCESS",
+        "events.1.toolName": "lookup",
+        "events.1.executionStatus": "ERROR",
+        "events.1.idempotencyKey": "mcp:42:0b5c7a52-1f7e-4d2a-9a3e-9a8f2c1d0e11:2:lookup"
+      }
+    },
+    {
+      "name": "MCP tool outcome: batch over SSE: one event per answer",
+      "vars": {
+        "aforoReq": {
+          "plan": {
+            "productType": "MCP_SERVER",
+            "tools": true,
+            "plain": false,
+            "calls": [
+              {
+                "toolName": "send_sms",
+                "id": 1
+              },
+              {
+                "toolName": "lookup",
+                "id": 2
+              }
+            ],
+            "otherMessages": 0,
+            "metric": "api_calls",
+            "toolMetric": "mcp_server.tool_invocations",
+            "quotaMetric": "mcp_server.tool_invocations"
+          },
+          "method": "POST",
+          "path": "/mcp"
+        },
+        "aforoAnswerText": "data: {\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32602,\"message\":\"bad\"}}\n\ndata: {\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{}}\n\n",
+        "aforoCfg": {
+          "productType": "MCP_SERVER",
+          "statusOutcomes": {
+            "200": "PARTIAL"
+          }
+        }
+      },
+      "attributes": {
+        "headers": {
+          "content-type": "text/event-stream"
+        }
+      },
+      "expect": {
+        "events.#length": 2,
+        "events.0.executionStatus": "ERROR",
+        "events.1.executionStatus": "SUCCESS"
+      }
+    },
+    {
+      "name": "MCP tool outcome: a call whose id is not in the answer keeps the HTTP status result",
+      "vars": {
+        "aforoReq": {
+          "plan": {
+            "productType": "MCP_SERVER",
+            "tools": true,
+            "plain": false,
+            "calls": [
+              {
+                "toolName": "send_sms",
+                "id": 1
+              },
+              {
+                "toolName": "lookup",
+                "id": 3
+              }
+            ],
+            "otherMessages": 0,
+            "metric": "api_calls",
+            "toolMetric": "mcp_server.tool_invocations",
+            "quotaMetric": "mcp_server.tool_invocations"
+          },
+          "method": "POST",
+          "path": "/mcp"
+        },
+        "aforoAnswerText": "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"isError\":true}}",
+        "aforoCfg": {
+          "productType": "MCP_SERVER",
+          "statusOutcomes": {
+            "200": "PARTIAL"
+          }
+        }
+      },
+      "attributes": {
+        "headers": {
+          "content-type": "application/json"
+        }
+      },
+      "expect": {
+        "events.#length": 2,
+        "events.0.executionStatus": "ERROR",
+        "events.1.executionStatus": "PARTIAL"
+      }
+    },
+    {
+      "name": "MCP tool outcome: ids match by type: the string \"1\" is not the number 1",
+      "vars": {
+        "aforoReq": {
+          "plan": {
+            "productType": "MCP_SERVER",
+            "tools": true,
+            "plain": false,
+            "calls": [
+              {
+                "toolName": "send_sms",
+                "id": "1"
+              }
+            ],
+            "otherMessages": 0,
+            "metric": "api_calls",
+            "toolMetric": "mcp_server.tool_invocations",
+            "quotaMetric": "mcp_server.tool_invocations"
+          },
+          "method": "POST",
+          "path": "/mcp"
+        },
+        "aforoAnswerText": "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"isError\":true}}",
+        "aforoCfg": {
+          "productType": "MCP_SERVER",
+          "statusOutcomes": {
+            "200": "PARTIAL"
+          }
+        }
+      },
+      "attributes": {
+        "headers": {
+          "content-type": "application/json"
+        }
+      },
+      "expect": {
+        "events.#length": 1,
+        "events.0.executionStatus": "PARTIAL"
+      }
+    },
+    {
+      "name": "MCP tool outcome: string ids match",
+      "vars": {
+        "aforoReq": {
+          "plan": {
+            "productType": "MCP_SERVER",
+            "tools": true,
+            "plain": false,
+            "calls": [
+              {
+                "toolName": "send_sms",
+                "id": "call-7"
+              }
+            ],
+            "otherMessages": 0,
+            "metric": "api_calls",
+            "toolMetric": "mcp_server.tool_invocations",
+            "quotaMetric": "mcp_server.tool_invocations"
+          },
+          "method": "POST",
+          "path": "/mcp"
+        },
+        "aforoAnswerText": "{\"jsonrpc\":\"2.0\",\"id\":\"call-7\",\"result\":{\"isError\":true}}",
+        "aforoCfg": {
+          "productType": "MCP_SERVER"
+        }
+      },
+      "attributes": {
+        "headers": {
+          "content-type": "application/json"
+        }
+      },
+      "expect": {
+        "events.#length": 1,
+        "events.0.executionStatus": "ERROR"
+      }
+    },
+    {
+      "name": "MCP tool outcome: number ids match by value (1 and 1.0)",
+      "vars": {
+        "aforoReq": {
+          "plan": {
+            "productType": "MCP_SERVER",
+            "tools": true,
+            "plain": false,
+            "calls": [
+              {
+                "toolName": "send_sms",
+                "id": 1
+              }
+            ],
+            "otherMessages": 0,
+            "metric": "api_calls",
+            "toolMetric": "mcp_server.tool_invocations",
+            "quotaMetric": "mcp_server.tool_invocations"
+          },
+          "method": "POST",
+          "path": "/mcp"
+        },
+        "aforoAnswerText": "{\"jsonrpc\":\"2.0\",\"id\":1.0,\"result\":{\"isError\":true}}",
+        "aforoCfg": {
+          "productType": "MCP_SERVER"
+        }
+      },
+      "attributes": {
+        "headers": {
+          "content-type": "application/json"
+        }
+      },
+      "expect": {
+        "events.#length": 1,
+        "events.0.executionStatus": "ERROR"
+      }
+    },
+    {
+      "name": "MCP tool outcome: a call without an id keeps the HTTP status; its sibling with an id takes its answer",
+      "vars": {
+        "aforoReq": {
+          "plan": {
+            "productType": "MCP_SERVER",
+            "tools": true,
+            "plain": false,
+            "calls": [
+              {
+                "toolName": "notify",
+                "id": null
+              },
+              {
+                "toolName": "lookup",
+                "id": 5
+              }
+            ],
+            "otherMessages": 0,
+            "metric": "api_calls",
+            "toolMetric": "mcp_server.tool_invocations",
+            "quotaMetric": "mcp_server.tool_invocations"
+          },
+          "method": "POST",
+          "path": "/mcp"
+        },
+        "aforoAnswerText": "[{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32600,\"message\":\"x\"}},{\"jsonrpc\":\"2.0\",\"id\":5,\"result\":{\"isError\":true}}]",
+        "aforoCfg": {
+          "productType": "MCP_SERVER",
+          "statusOutcomes": {
+            "200": "PARTIAL"
+          }
+        }
+      },
+      "attributes": {
+        "headers": {
+          "content-type": "application/json"
+        }
+      },
+      "expect": {
+        "events.#length": 2,
+        "events.0.executionStatus": "PARTIAL",
+        "events.1.executionStatus": "ERROR"
+      }
+    },
+    {
+      "name": "MCP tool outcome: two answers with the same id: the last counts (as Kong)",
+      "vars": {
+        "aforoReq": {
+          "plan": {
+            "productType": "MCP_SERVER",
+            "tools": true,
+            "plain": false,
+            "calls": [
+              {
+                "toolName": "send_sms",
+                "id": 1
+              }
+            ],
+            "otherMessages": 0,
+            "metric": "api_calls",
+            "toolMetric": "mcp_server.tool_invocations",
+            "quotaMetric": "mcp_server.tool_invocations"
+          },
+          "method": "POST",
+          "path": "/mcp"
+        },
+        "aforoAnswerText": "[{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"isError\":true}},{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}]",
+        "aforoCfg": {
+          "productType": "MCP_SERVER",
+          "statusOutcomes": {
+            "200": "PARTIAL"
+          }
+        }
+      },
+      "attributes": {
+        "headers": {
+          "content-type": "application/json"
+        }
+      },
+      "expect": {
+        "events.#length": 1,
+        "events.0.executionStatus": "SUCCESS"
+      }
+    },
+    {
+      "name": "MCP tool outcome: an answer that is not JSON keeps the HTTP status result (SUCCESS on a 200)",
+      "vars": {
+        "aforoReq": {
+          "plan": {
+            "productType": "MCP_SERVER",
+            "tools": true,
+            "plain": false,
+            "calls": [
+              {
+                "toolName": "send_sms",
+                "id": 1
+              }
+            ],
+            "otherMessages": 0,
+            "metric": "api_calls",
+            "toolMetric": "mcp_server.tool_invocations",
+            "quotaMetric": "mcp_server.tool_invocations"
+          },
+          "method": "POST",
+          "path": "/mcp"
+        },
+        "aforoAnswerText": "upstream said no",
+        "aforoCfg": {
+          "productType": "MCP_SERVER"
+        }
+      },
+      "attributes": {
+        "headers": {
+          "content-type": "application/json"
+        }
+      },
+      "expect": {
+        "events.#length": 1,
+        "events.0.executionStatus": "SUCCESS"
+      }
+    },
+    {
+      "name": "MCP tool outcome: an answer that is not JSON keeps the HTTP status result (status-outcomes applies)",
+      "vars": {
+        "aforoReq": {
+          "plan": {
+            "productType": "MCP_SERVER",
+            "tools": true,
+            "plain": false,
+            "calls": [
+              {
+                "toolName": "send_sms",
+                "id": 1
+              }
+            ],
+            "otherMessages": 0,
+            "metric": "api_calls",
+            "toolMetric": "mcp_server.tool_invocations",
+            "quotaMetric": "mcp_server.tool_invocations"
+          },
+          "method": "POST",
+          "path": "/mcp"
+        },
+        "aforoAnswerText": "<html>oops</html>",
+        "aforoCfg": {
+          "productType": "MCP_SERVER",
+          "statusOutcomes": {
+            "200": "PARTIAL"
+          }
+        }
+      },
+      "attributes": {
+        "headers": {
+          "content-type": "application/json"
+        }
+      },
+      "expect": {
+        "events.#length": 1,
+        "events.0.executionStatus": "PARTIAL"
+      }
+    },
+    {
+      "name": "MCP tool outcome: an empty answer keeps the HTTP status result",
+      "vars": {
+        "aforoReq": {
+          "plan": {
+            "productType": "MCP_SERVER",
+            "tools": true,
+            "plain": false,
+            "calls": [
+              {
+                "toolName": "send_sms",
+                "id": 1
+              }
+            ],
+            "otherMessages": 0,
+            "metric": "api_calls",
+            "toolMetric": "mcp_server.tool_invocations",
+            "quotaMetric": "mcp_server.tool_invocations"
+          },
+          "method": "POST",
+          "path": "/mcp"
+        },
+        "aforoAnswerText": "",
+        "aforoCfg": {
+          "productType": "MCP_SERVER"
+        }
+      },
+      "attributes": {
+        "headers": {
+          "content-type": "application/json"
+        }
+      },
+      "expect": {
+        "events.#length": 1,
+        "events.0.executionStatus": "SUCCESS"
+      }
+    },
+    {
+      "name": "MCP tool outcome: a JSON value that is not a message keeps the HTTP status result",
+      "vars": {
+        "aforoReq": {
+          "plan": {
+            "productType": "MCP_SERVER",
+            "tools": true,
+            "plain": false,
+            "calls": [
+              {
+                "toolName": "send_sms",
+                "id": 1
+              }
+            ],
+            "otherMessages": 0,
+            "metric": "api_calls",
+            "toolMetric": "mcp_server.tool_invocations",
+            "quotaMetric": "mcp_server.tool_invocations"
+          },
+          "method": "POST",
+          "path": "/mcp"
+        },
+        "aforoAnswerText": "[]",
+        "aforoCfg": {
+          "productType": "MCP_SERVER",
+          "statusOutcomes": {
+            "200": "PARTIAL"
+          }
+        }
+      },
+      "attributes": {
+        "headers": {
+          "content-type": "application/json"
+        }
+      },
+      "expect": {
+        "events.#length": 1,
+        "events.0.executionStatus": "PARTIAL"
+      }
+    },
+    {
+      "name": "MCP tool outcome: an answer that was not read (oversized, chunked or compressed: no text) keeps the HTTP status result",
+      "vars": {
+        "aforoReq": {
+          "plan": {
+            "productType": "MCP_SERVER",
+            "tools": true,
+            "plain": false,
+            "calls": [
+              {
+                "toolName": "send_sms",
+                "id": 1
+              }
+            ],
+            "otherMessages": 0,
+            "metric": "api_calls",
+            "toolMetric": "mcp_server.tool_invocations",
+            "quotaMetric": "mcp_server.tool_invocations"
+          },
+          "method": "POST",
+          "path": "/mcp"
+        },
+        "aforoAnswerText": null,
+        "aforoCfg": {
+          "productType": "MCP_SERVER"
+        }
+      },
+      "attributes": {
+        "headers": {
+          "content-type": "application/json"
+        }
+      },
+      "expect": {
+        "events.#length": 1,
+        "events.0.executionStatus": "SUCCESS"
+      }
+    },
+    {
+      "name": "MCP tool outcome: an answer that was not read: status-outcomes applies as before",
+      "vars": {
+        "aforoReq": {
+          "plan": {
+            "productType": "MCP_SERVER",
+            "tools": true,
+            "plain": false,
+            "calls": [
+              {
+                "toolName": "send_sms",
+                "id": 1
+              }
+            ],
+            "otherMessages": 0,
+            "metric": "api_calls",
+            "toolMetric": "mcp_server.tool_invocations",
+            "quotaMetric": "mcp_server.tool_invocations"
+          },
+          "method": "POST",
+          "path": "/mcp"
+        },
+        "aforoAnswerText": null,
+        "aforoCfg": {
+          "productType": "MCP_SERVER",
+          "statusOutcomes": {
+            "200": "PARTIAL"
+          }
+        }
+      },
+      "attributes": {
+        "headers": {
+          "content-type": "application/json"
+        }
+      },
+      "expect": {
+        "events.#length": 1,
+        "events.0.executionStatus": "PARTIAL"
+      }
+    },
+    {
+      "name": "MCP tool outcome: HTTP 500 stays ERROR even when the answer says success",
+      "vars": {
+        "aforoReq": {
+          "plan": {
+            "productType": "MCP_SERVER",
+            "tools": true,
+            "plain": false,
+            "calls": [
+              {
+                "toolName": "send_sms",
+                "id": 1
+              }
+            ],
+            "otherMessages": 0,
+            "metric": "api_calls",
+            "toolMetric": "mcp_server.tool_invocations",
+            "quotaMetric": "mcp_server.tool_invocations"
+          },
+          "method": "POST",
+          "path": "/mcp"
+        },
+        "aforoAnswerText": "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"isError\":false}}",
+        "aforoCfg": {
+          "productType": "MCP_SERVER"
+        }
+      },
+      "attributes": {
+        "headers": {
+          "content-type": "application/json"
+        },
+        "statusCode": 500
+      },
+      "expect": {
+        "events.#length": 1,
+        "events.0.executionStatus": "ERROR",
+        "events.0.statusCode": 500
+      }
+    },
+    {
+      "name": "MCP tool outcome: HTTP 504 stays TIMEOUT whatever the answer",
+      "vars": {
+        "aforoReq": {
+          "plan": {
+            "productType": "MCP_SERVER",
+            "tools": true,
+            "plain": false,
+            "calls": [
+              {
+                "toolName": "send_sms",
+                "id": 1
+              }
+            ],
+            "otherMessages": 0,
+            "metric": "api_calls",
+            "toolMetric": "mcp_server.tool_invocations",
+            "quotaMetric": "mcp_server.tool_invocations"
+          },
+          "method": "POST",
+          "path": "/mcp"
+        },
+        "aforoAnswerText": "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"isError\":true}}",
+        "aforoCfg": {
+          "productType": "MCP_SERVER"
+        }
+      },
+      "attributes": {
+        "headers": {
+          "content-type": "application/json"
+        },
+        "statusCode": 504
+      },
+      "expect": {
+        "events.#length": 1,
+        "events.0.executionStatus": "TIMEOUT"
+      }
+    },
+    {
+      "name": "MCP tool outcome: a 3xx answer is not used: the HTTP status decides",
+      "vars": {
+        "aforoReq": {
+          "plan": {
+            "productType": "MCP_SERVER",
+            "tools": true,
+            "plain": false,
+            "calls": [
+              {
+                "toolName": "send_sms",
+                "id": 1
+              }
+            ],
+            "otherMessages": 0,
+            "metric": "api_calls",
+            "toolMetric": "mcp_server.tool_invocations",
+            "quotaMetric": "mcp_server.tool_invocations"
+          },
+          "method": "POST",
+          "path": "/mcp"
+        },
+        "aforoAnswerText": "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"isError\":true}}",
+        "aforoCfg": {
+          "productType": "MCP_SERVER"
+        }
+      },
+      "attributes": {
+        "headers": {
+          "content-type": "application/json"
+        },
+        "statusCode": 302
+      },
+      "expect": {
+        "events.#length": 1,
+        "events.0.executionStatus": "SUCCESS"
+      }
+    },
+    {
+      "name": "MCP tool outcome: an answer found decides over status-outcomes (as Kong)",
+      "vars": {
+        "aforoReq": {
+          "plan": {
+            "productType": "MCP_SERVER",
+            "tools": true,
+            "plain": false,
+            "calls": [
+              {
+                "toolName": "send_sms",
+                "id": 1
+              },
+              {
+                "toolName": "lookup",
+                "id": 2
+              }
+            ],
+            "otherMessages": 0,
+            "metric": "api_calls",
+            "toolMetric": "mcp_server.tool_invocations",
+            "quotaMetric": "mcp_server.tool_invocations"
+          },
+          "method": "POST",
+          "path": "/mcp"
+        },
+        "aforoAnswerText": "[{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}},{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"isError\":true}}]",
+        "aforoCfg": {
+          "productType": "MCP_SERVER",
+          "statusOutcomes": {
+            "200": "PARTIAL"
+          }
+        }
+      },
+      "attributes": {
+        "headers": {
+          "content-type": "application/json"
+        }
+      },
+      "expect": {
+        "events.#length": 2,
+        "events.0.executionStatus": "SUCCESS",
+        "events.1.executionStatus": "ERROR"
+      }
+    },
+    {
+      "name": "MCP tool outcome: an answer text on a non-MCP product is ignored",
+      "vars": {
+        "aforoReq": {
+          "plan": {
+            "productType": "API",
+            "tools": false,
+            "plain": true,
+            "calls": [],
+            "otherMessages": 0,
+            "metric": "api_calls",
+            "toolMetric": null,
+            "quotaMetric": "mcp_server.tool_invocations"
+          },
+          "method": "POST",
+          "path": "/mcp"
+        },
+        "aforoAnswerText": "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"isError\":true}}",
+        "aforoCfg": {
+          "productType": "API"
+        }
+      },
+      "attributes": {
+        "headers": {
+          "content-type": "application/json"
+        }
+      },
+      "expect": {
+        "events.#length": 1,
+        "events.0.productType": "API",
+        "events.0.executionStatus": "SUCCESS"
+      }
     }
   ]
 }

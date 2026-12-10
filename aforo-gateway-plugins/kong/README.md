@@ -2,7 +2,7 @@
 
 A Kong Gateway plugin that captures API usage events in Kong's `log` phase and batch-forwards them to Aforo for billing and analytics. Metering runs after the response is sent, so it adds no latency to the request path.
 
-**Version:** 2.8.5 · Apache-2.0 · [Changelog](CHANGELOG.md) · [User guide](USER_GUIDE.md)
+**Version:** 2.8.6 · Apache-2.0 · [Changelog](CHANGELOG.md) · [User guide](USER_GUIDE.md)
 
 ## Install
 
@@ -27,7 +27,7 @@ cd SDKs/aforo-gateway-plugins/kong
 luarocks install lua-resty-http
 
 # 3. Build + install the plugin from the rockspec in this folder
-luarocks make kong-plugin-aforo-metering-2.8.5-1.rockspec
+luarocks make kong-plugin-aforo-metering-2.8.6-1.rockspec
 ```
 
 Then tell Kong to load it and reserve the shared memory it uses. In `kong.conf`:
@@ -141,7 +141,7 @@ A header that is present but unusable (not valid text, or longer than Aforo acce
 
 In the `log` phase, after the last byte of the response has gone to the client — also for chunked and streamed responses — so metering never delays the call. A call is not recorded when:
 
-- this plugin refused it (JWT 401, rate-limit or margin-guard 429, pre-flight 429/503, a malformed MCP body 400);
+- this plugin refused it (JWT 401, a key not bought for this product 403, rate-limit or margin-guard 429, pre-flight 429/503, a malformed MCP body 400);
 - its status is in `exclude_status_codes` (default 401, 403, 429 — which also covers `key-auth` and `acl` refusals, which happen before this plugin runs; keep those codes in the list);
 - its path is in `exclude_paths`, or it is a CORS preflight;
 - it is an MCP message that is not a `tools/call` (see above).
@@ -177,9 +177,10 @@ With `preflight_quota_enabled`, the access phase asks the ingestor's `POST /api/
 - `X-Aforo-Metric` and `X-Aforo-Quantity` come from the response and do not exist yet: the configured metric is checked, and the question is whether the quota is already used up. A metric the upstream renames is still enforced by the ingestor when the event arrives.
 - `estimatedQuantity` is a numeric `quantity_source`, else 1 (a quantity from the response is not known yet).
 - **Known limitation: a quantity from the response can overshoot the quota.** With `quantity_source = response_size` or an upstream `X-Aforo-Quantity`, the check asks about 1 unit, because the real quantity exists only after the upstream answers. A customer just under the limit is let through, and that one call can take them past it by the rest of its quantity (for example 1 unit left, a call billed 5,000 tokens). The ingestor still records the full quantity, and the next check is refused. Use a fixed numeric `quantity_source` when an overshoot of one call matters.
-- `DENY` answers 429 with `Retry-After` (whole seconds, at least 1), and the refused call is not metered. `WARN` lets the call through with `X-RateLimit-Warning`. `ALLOW` and `WARN` are cached for `preflight_quota_cache_ttl_ms`. A `DENY` is cached until its `retryAfterMs` (at most 60 s, 5 s when the answer has none) and answered from the cache with the remaining `Retry-After` (2.8.0; before, every refused request asked again). A top-up therefore unblocks within that wait.
+- `DENY` answers 429 with `Retry-After` (whole seconds, at least 1), and the refused call is not metered. `Retry-After` and the body's `retryAfter` are the real time until the limit resets, from the ingestor's `retryAfterMs` (2.8.6): days for a monthly hard limit, at most a year, 5 s when the answer has none. Before 2.8.6 they were capped at 60 s, so a client out of a monthly quota was told to come back every minute. `WARN` lets the call through with `X-RateLimit-Warning`. `ALLOW` and `WARN` are cached for `preflight_quota_cache_ttl_ms`. A `DENY` is cached until its `retryAfterMs` but at most 60 s, and answered from the cache with the real time left (2.8.0; before, every refused request asked again). A top-up or a plan change therefore unblocks within a minute, whatever `Retry-After` said.
 - Timeout (default 300 ms), error or non-200: the call goes through (fail-open), unless `preflight_quota_fail_open=false`, which answers 503.
 - **Prepaid customers fail closed** (2.8.3). The ingestor's answer says whether a wallet pays for the customer's usage first (`"prepaid": true` for a billable subscription on a PREPAID or HYBRID offering, `false` when all are POSTPAID, left out when it does not know). The plugin keeps the last `true` per tenant and customer in `aforo_cache` for 7 days, refreshed by every answer that repeats it; `false` removes it; an answer without the field changes nothing. While the check cannot answer (timeout, error, non-200, unreadable answer, open breaker), such a customer gets the same 503 `{"message":"Quota check unavailable"}` with `Retry-After: 1` as `preflight_quota_fail_open=false`, even when `preflight_quota_fail_open` is `true`. Everyone else is let through as before. It is per customer, not per metric, because the ingestor decides it per customer. A customer the plugin has never had an answer for is not known to be prepaid and is let through. `preflight_quota_prepaid_fail_closed=false` turns it off.
+- **Held calls** (2.8.6): the check asks the ingestor to hold a batch of `preflight_quota_batch` calls (default 10). Under a hard limit on a call count the ingestor answers `heldCalls`, and that answer then serves at most that many requests (counted with an atomic `incr` in `aforo_cache`, shared by all workers; unspent ones are dropped after 30 s, inside the ingestor's 120 s hold), never by time. Before, one `ALLOW` was reused by every worker for `preflight_quota_cache_ttl_ms` while it had held one call, so under load more calls went through than the limit. An answer without `heldCalls` (an older ingestor, a rule that is not a count) is cached by time as before. Needs usage-ingestor #168 for `heldCalls`.
 - **Circuit breaker** (2.8.0): after `preflight_quota_breaker_threshold` (5) failures in a row the check is not called for `preflight_quota_breaker_cooldown_s` (10 s) and the fail mode applies at once, so an outage does not cost each request the full timeout. Then one request probes; success closes the breaker, failure opens it again. Shared by all workers, per quota-check URL and tenant. `0` turns it off.
 
 ## Configuration
@@ -252,13 +253,14 @@ Every option lives under `config.*`. `aforo_endpoint`, `api_key`, and `tenant_id
 | `preflight_quota_url` | string | origin of `aforo_endpoint` + `/api/v1/quota/check` | Quota-check endpoint. |
 | `preflight_quota_api_key` | string | `api_key` | Key sent as `X-API-Key` on the check. Set it only when the ingestor does not accept `api_key` for the check. Stored encrypted. |
 | `preflight_quota_timeout_ms` | integer | `300` | Timeout for the check, in ms (it is on the request path, on a cache miss). 300 allows for Kong-to-Aforo over the internet. |
-| `preflight_quota_cache_ttl_ms` | integer | `1000` | How long an `ALLOW` or `WARN` is cached per tenant/customer/metric. A `DENY` is cached until its `Retry-After` (at most 60 s). `0` disables both. |
+| `preflight_quota_cache_ttl_ms` | integer | `1000` | How long an `ALLOW` or `WARN` is cached per tenant/customer/metric. A `DENY` is cached until its `Retry-After`, at most 60 s (its `Retry-After` is not capped, 2.8.6). `0` disables both. |
+| `preflight_quota_batch` | integer | `10` | Calls one check asks the ingestor to hold under a hard-limit count (1-100); the answer then serves at most the `heldCalls` it returns. `1` holds one call per check. |
 | `preflight_quota_fail_open` | boolean | `true` | On error, timeout, non-200 or an open breaker: let the request through (`true`) or answer 503 (`false`). With `true`, customers known to be prepaid still get 503 unless `preflight_quota_prepaid_fail_closed` is `false`. |
 | `preflight_quota_prepaid_fail_closed` | boolean | `true` | 2.8.3. On error, timeout, non-200 or an open breaker, answer 503 to a customer the ingestor last reported as prepaid, even with `preflight_quota_fail_open=true`. `false` applies `preflight_quota_fail_open` to everyone, as before 2.8.4. See [Pre-flight quota check](#pre-flight-quota-check). |
 | `preflight_quota_breaker_threshold` | integer | `5` | Failures in a row that open the quota-check circuit breaker. `0` turns it off. |
 | `preflight_quota_breaker_cooldown_s` | integer | `10` | Seconds the breaker stays open before one request probes again. |
 | `exclude_paths` | array | `["/health","/ready","/metrics"]` | Paths skipped from metering. An entry matches that path and anything below it: `/health` skips `/health` and `/health/live`, not `/healthcare`. |
-| `exclude_status_codes` | array | `[401,403,429]` | Status codes skipped from metering. Keep 401 and 403 in it when `key-auth` / `acl` sit in front: their refusals happen before this plugin runs. Separately, a request this plugin refuses itself (JWT 401, rate-limit or margin-guard 429, pre-flight quota 429/503) is never metered, whatever this list says. |
+| `exclude_status_codes` | array | `[401,403,429]` | Status codes skipped from metering. Keep 401 and 403 in it when `key-auth` / `acl` sit in front: their refusals happen before this plugin runs. Separately, a request this plugin refuses itself (JWT 401, a key not bought for this product 403, rate-limit or margin-guard 429, pre-flight quota 429/503) is never metered, whatever this list says. |
 
 ## Customer identity
 
@@ -271,6 +273,15 @@ Every event needs a `customerId`. The plugin takes it from one of three sources,
 | Aforo-issued JWTs and no Kong auth plugin | `jwt_validation_enabled: true` + `jwt_audience` + `jwt_public_key` (or `jwt_jwks_uri`) | the `customer_id` (else `sub`) claim of the token this plugin verified; the consumer when the token names none |
 
 When both JWT options are set, `customer_id_jwt_claim` decides. A claim is used only from a token whose signature was verified on this gateway. An id the ingestor would refuse (over 64 characters, counted as the ingestor counts them, or not valid text) is not metered and is counted as `invalid_field`.
+
+### An API key works only on the products it was bought for (2.8.6)
+
+Aforo gives each customer one Kong consumer that holds all of the customer's keys, with one `acl` group per product bought, so `acl` alone lets any of the customer's keys onto every product the customer bought. The plugin also checks the key itself, the way the MuleSoft and Apigee policies do:
+
+- Aforo's Deploy tags the plugin instance on a product's service `aforo-product-{productId}`, and Aforo tags each key-auth credential it pushes (subscription keys and agent client secrets) `aforo-product-{productId}` for every product the key grants.
+- When the request's credential has at least one `aforo-product-` tag, the plugin instance has at least one, and they share none, the request is refused **403** `{"message":"This API key does not grant access to this API"}`. It is not billed and the pre-flight quota check is not asked. It runs after JWT validation and before everything else this plugin checks.
+- Nothing changes for a credential without `aforo-product-` tags (keys pushed before organization-service tagged them, keys added by hand), for a plugin instance without them, or for a caller with no Kong credential (JWT). If the plugin's own tags cannot be read, the key is let through and a warning is logged at most every 300 s.
+- No setting and no schema field. The instance's tags are read from the plugin entity (`kong.plugin.get_id()`, `kong.db.plugins:select`) and cached in `kong.core_cache` under the plugin's cache key, which Kong clears when the plugin changes (Admin API, DB-less or hybrid reconfigure, Konnect). Only a credential with product tags costs a lookup, once per plugin until the next change.
 
 ## Dropped events
 
