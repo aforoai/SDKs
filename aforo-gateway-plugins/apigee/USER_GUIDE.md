@@ -1,6 +1,6 @@
 # Aforo for Apigee X: user guide
 
-**Version:** 3.1.4 · **Updated:** 2026-12-03 · **Audience:** engineers running Apigee X or hybrid who want their API metered and quota-enforced by Aforo without changing their API.
+**Version:** 3.2.0 · **Updated:** 2026-12-04 · **Audience:** engineers running Apigee X or hybrid who want their API metered and quota-enforced by Aforo without changing their API.
 
 Aforo's organization service normally does every step below when you connect your Apigee org in Aforo and deploy a product to it. This guide does it by hand: for a test org, for troubleshooting, or to see exactly what Aforo changes. The [README](README.md) is the reference for every setting.
 
@@ -170,6 +170,8 @@ With `jwt_validation_enabled`, a revoked Aforo JWT gets 401 within `jti_cache_se
 
 ## Upgrading from 3.1.0
 
+From 3.2.0, `jwt_validation_enabled` also needs the KVM key `jwt_audience` (`https://api.aforo.ai`): add it **before** you deploy the new `aforo-access`, or every call with a JWT gets 401. Older versions ignore the key.
+
 Import and deploy `aforo-access` again. If you use `jwt_validation_enabled`, add the KVM key `aforo_org_service_url`: from 3.1.1 the flow checks that the JWT is not revoked, and without the URL every check counts as no answer (the call still goes through by default, and each one is logged). To keep the 3.1.0 behaviour, set `jti_check_enabled` to `false`.
 
 ## Upgrading from 3.0
@@ -185,13 +187,13 @@ Nothing to change: 3.1.0 adds the opt-in `pubsub` delivery mode and the `pubsub_
 3. Give each app (or developer) the `aforo_customer_id` attribute. `customer_id_source` is gone.
 4. Global `product_type`, `default_metric`, `metric_mappings` (EXACT/PREFIX/CONTAINS), `metric_name_pattern`, `mcp_enabled` and `mcp_product_id` are no longer read. `metric_mappings__{p}` uses Lua patterns, as in Kong.
 5. Margin guard (`margin_guard_enabled`, `margin_guard_url`) was removed. It ran after the upstream had already served the call and called an internal Aforo endpoint.
-6. Move the JWT keys you use (`jwt_validation_enabled`, `aforo_jwks_uri`, `aforo_jwt_issuer`) as they are: they are now read by `aforo-access`.
+6. Move the JWT keys you use (`jwt_validation_enabled`, `aforo_jwks_uri`, `aforo_jwt_issuer`) as they are: they are now read by `aforo-access`. Add `jwt_audience` (required since 3.2.0).
 
 ## Troubleshooting
 
 | Symptom | Check |
 |---|---|
-| Every call 401 | Is the key the app's **consumerKey**, approved, with an API product that includes this proxy? With JWT on, is there a valid `Authorization: Bearer`? |
+| Every call 401 | Is the key the app's **consumerKey**, approved, with an API product that includes this proxy? With JWT on, is there a valid `Authorization: Bearer`, and is `jwt_audience` the token's `aud`? |
 | Calls pass but nothing in Aforo, and never a 429 | A bundle older than 3.1.4: in a Debug session the ServiceCallouts `AforoMeteringSendAsync` / `AforoQuotaCheck` show `servicecallout.*.failed = true` and status 404, because Apigee X sent them to the bare host. Import this version of both shared flows. |
 | Calls pass but nothing in Aforo | Debug: `aforo.skipReason`. Look for `no verified customer` (attribute missing), `API product … has no Aforo settings`, or `KVM aforo_endpoint or api_key is not set`. In `async` mode, also try `sync` to see the ingestor's answer. |
 | `aforo.skipReason` says `not an https URL` | `aforo_endpoint` is `http://`. Only https works; nothing is sent until it is changed. |

@@ -6,6 +6,17 @@ This bundle ships on the Aforo gateway-plugins line; the whole repo is versioned
 
 ## [Unreleased]
 
+## [3.2.0] — 2026-12-04
+
+The token audience is required (G326). **Breaking with `jwt_validation_enabled = true`**; without it nothing changes. Not run on a live Apigee org.
+
+### Changed
+- **`aforo-access` checks the JWT's `aud`.** `AforoJwtValidation` has `<Audience>` from the new KVM key `jwt_audience`; set it to `https://api.aforo.ai`, which organization-service writes into every OAuth access token. Until 3.1.4 a token minted for another service of the same tenant was accepted. A token with another `aud`, or none, gets 401 and is not metered. With `jwt_audience` unset or blank every JWT is refused: by VerifyJWT, and by `aforo-access.js` (`AUDIENCE_NOT_CONFIGURED`) in case VerifyJWT skips an unset audience. One audience per organization; no opt-out switch (Kong 2.8.4 has one).
+- Upgrade: add `jwt_audience` to the KVM first (3.1.4 and older ignore it), then import and deploy `aforo-access`. `aforo-metering` is unchanged from 3.1.4. Coming from 3.1.3 or older, re-import and deploy both shared flows to pick up the 3.1.4 fix.
+
+### Tests
+- Three flow tests: `aud` as a string and in an array, wrong, longer, missing; `jwt_audience` unset or blank; JWT validation off. The simulator's VerifyJWT checks the audience.
+
 ## [3.1.4] — 2026-12-03
 
 First live calls through both shared flows (Apigee X eval org, organization-service one-click deploy): every call was served, but no usage event and no quota check ever reached Aforo. Re-import and deploy both shared flows; no KVM change.

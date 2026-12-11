@@ -616,6 +616,15 @@ return {
                             description = "Seconds the breaker stays open before one request probes the quota check again.",
                         },
                     },
+                    -- 2.8.6 (#21): held calls; see preflight-quota.lua.
+                    {
+                        preflight_quota_batch = {
+                            type = "integer",
+                            default = 10,
+                            between = { 1, 100 },
+                            description = "Calls one quota check asks the ingestor to hold under a hard-limit count. The answer then serves at most the heldCalls the ingestor returns, so many workers and nodes cannot let more calls through than the limit. 1 turns batches off (one call held per check).",
+                        },
+                    },
                     -- Exclusions
                     {
                         exclude_paths = {

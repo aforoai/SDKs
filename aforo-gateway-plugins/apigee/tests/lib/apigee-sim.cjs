@@ -323,6 +323,16 @@ function runVerifyJwt(msg, policy) {
         issuer: msg.get(kid(policy, 'Issuer').attrs.ref)
     }) : null;
     if (!claims) throw new Fault(401, '{"fault":"steps.jwt.InvalidToken"}', {}, 'steps.jwt.InvalidToken');
+    const audience = kid(policy, 'Audience');
+    if (audience) {
+        const want = msg.get(audience.attrs.ref);
+        if (want === null || want === undefined || want === '') {
+            // env.jwtSkipsUnsetAudience: a runtime that skips the check instead of failing.
+            if (!msg.env.jwtSkipsUnsetAudience) throw new Fault(401, '{"fault":"steps.jwt.FailedToResolveVariable"}', {}, 'steps.jwt.FailedToResolveVariable');
+        } else if (![].concat(claims.aud === undefined ? [] : claims.aud).includes(want)) {
+            throw new Fault(401, '{"fault":"steps.jwt.JwtAudienceMismatch"}', {}, 'steps.jwt.JwtAudienceMismatch');
+        }
+    }
     for (const [k, v] of Object.entries(claims)) msg.set(`jwt.${name}.decoded.claim.${k}`, v);
 }
 
