@@ -14,6 +14,13 @@ This monorepo ships five gateway metering plugins (Kong, Apigee, AWS Lambda, Azu
 - The quota check asks the usage-ingestor to hold a batch of calls (`preflight_quota_batch`, default 10) and serves each answer at most the `heldCalls` it returns, instead of reusing an `ALLOW` for 1 s while only one call was held. The 9 December 2026 AWS load test let more calls than a 300-call hard limit through; with a 1 ms cache exactly 300. Needs usage-ingestor #168 (deployed) for `heldCalls`; with an older ingestor the plugin caches by time as before. Details: `kong/CHANGELOG.md` 2.8.6.
 - AWS Lambda 2.9.0 (the same change for the Lambda metering proxy, `PREFLIGHT_QUOTA_BATCH`) is not in this sync.
 
+### Apigee 3.2.0: the token audience is required (G326)
+
+**Breaking for gateways that validate Aforo JWTs. Set the audience before upgrading.** Same rule as Kong 2.8.4 below.
+
+- **Apigee 3.2.0:** `jwt_validation_enabled` requires the new KVM key `jwt_audience` (`https://api.aforo.ai`). `AforoJwtValidation` checks `aud`; a token with another `aud`, or none, gets 401 and is not metered. With `jwt_audience` unset or blank every JWT is refused (`AUDIENCE_NOT_CONFIGURED`). `aforo-metering` is unchanged from 3.1.4. Not run on an Apigee org. Details: `apigee/CHANGELOG.md` 3.2.0.
+- Azure APIM 2.5.0 (the same change for `aforo-jwt-validation`) is not in this sync.
+
 ### Apigee 3.1.4: usage events and quota checks reach Aforo
 
 - All five ServiceCallouts in `aforo-access` and `aforo-metering` read `https://{host}{path}` instead of `https://{hostAndPath}`. With one variable, Apigee X sent every call to the bare host (404), so no Apigee event was ever ingested and the quota check never denied. Found and verified on a live Apigee X eval org on 2026-12-03. Details: `apigee/CHANGELOG.md` 3.1.4. organization-service's bundled copies need the same files.
