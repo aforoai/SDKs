@@ -24,7 +24,8 @@
       "aforoPropQuotaEnabled": "=",
       "aforoPropQuotaCheckUrl": "=",
       "aforoPropQuotaTimeoutMs": "=",
-      "aforoPropQuotaFailOpen": "="
+      "aforoPropQuotaFailOpen": "=",
+      "aforoPropTokenMetrics": "="
     }
   },
   "cases": [
@@ -323,6 +324,90 @@
       "expect": {
         "pendingMaxEntries": 10000,
         "pendingTtlS": 900
+      }
+    },
+    {
+      "name": "token-metrics empty: the AI Agent token units, no warning",
+      "expect": {
+        "tokenMetrics": {
+          "INPUT": "Agent Input Tokens",
+          "OUTPUT": "Agent Output Tokens",
+          "CACHE_READ": "Agent Cache Read Tokens",
+          "CACHE_WRITE": "Agent Cache Write Tokens",
+          "REASONING": "Agent Reasoning Tokens"
+        },
+        "warnings": []
+      }
+    },
+    {
+      "name": "token-metrics names some types (case-insensitive, trimmed); the rest keep their defaults",
+      "vars": {
+        "aforoPropTokenMetrics": "={\"input\":\" llm.input \",\"OUTPUT\":\"llm.output\",\"BOGUS\":\"x\"}"
+      },
+      "expect": {
+        "tokenMetrics": {
+          "INPUT": "llm.input",
+          "OUTPUT": "llm.output",
+          "CACHE_READ": "Agent Cache Read Tokens",
+          "CACHE_WRITE": "Agent Cache Write Tokens",
+          "REASONING": "Agent Reasoning Tokens"
+        },
+        "warnings": []
+      }
+    },
+    {
+      "name": "token-metrics: an unusable name keeps that type's default, with a warning",
+      "vars": {
+        "aforoPropTokenMetrics": "={\"CACHE_READ\":\"\",\"REASONING\":7,\"INPUT\":\"ok\"}"
+      },
+      "expect": {
+        "tokenMetrics": {
+          "INPUT": "ok",
+          "OUTPUT": "Agent Output Tokens",
+          "CACHE_READ": "Agent Cache Read Tokens",
+          "CACHE_WRITE": "Agent Cache Write Tokens",
+          "REASONING": "Agent Reasoning Tokens"
+        },
+        "warnings": [
+          "token-metrics: unusable metric name for CACHE_READ; its default is used",
+          "token-metrics: unusable metric name for REASONING; its default is used"
+        ]
+      }
+    },
+    {
+      "name": "token-metrics that is not valid JSON is ignored with a warning",
+      "vars": {
+        "aforoPropTokenMetrics": "={\"INPUT\":"
+      },
+      "expect": {
+        "tokenMetrics": {
+          "INPUT": "Agent Input Tokens",
+          "OUTPUT": "Agent Output Tokens",
+          "CACHE_READ": "Agent Cache Read Tokens",
+          "CACHE_WRITE": "Agent Cache Write Tokens",
+          "REASONING": "Agent Reasoning Tokens"
+        },
+        "warnings": [
+          "token-metrics is not a JSON object; the default token metrics are used"
+        ]
+      }
+    },
+    {
+      "name": "token-metrics that is a JSON array is ignored with a warning",
+      "vars": {
+        "aforoPropTokenMetrics": "=[\"INPUT\"]"
+      },
+      "expect": {
+        "tokenMetrics": {
+          "INPUT": "Agent Input Tokens",
+          "OUTPUT": "Agent Output Tokens",
+          "CACHE_READ": "Agent Cache Read Tokens",
+          "CACHE_WRITE": "Agent Cache Write Tokens",
+          "REASONING": "Agent Reasoning Tokens"
+        },
+        "warnings": [
+          "token-metrics is not a JSON object; the default token metrics are used"
+        ]
       }
     }
   ]

@@ -29,6 +29,23 @@
  * An upstream header that is present but unusable (control characters, too
  * long) skips the event rather than billing a different identity.
  *
+ * LLM token usage (3.3.0; aforo-metering-sdks contract/LLM-USAGE-SPEC.md,
+ * section 9): an upstream that knows its token usage reports it in RESPONSE
+ * headers, already split into disjoint types:
+ *   x-aforo-input-tokens, x-aforo-output-tokens, x-aforo-cache-read-tokens,
+ *   x-aforo-cache-write-tokens, x-aforo-reasoning-tokens   (counts)
+ *   x-aforo-model (128 characters), x-aforo-model-provider (64 characters)
+ * A count header that is missing, empty or not a non-negative integer reads
+ * as 0. Each type with a count above 0 adds one event to the call's events,
+ * in the order INPUT, OUTPUT, CACHE_READ, CACHE_WRITE, REASONING: metricName
+ * from token_metrics__{p}, else token_metrics, else the AI Agent defaults
+ * (Agent Input Tokens, ...), quantity = the count, tokenType, model and
+ * provider, idempotencyKey = messageid + ":tokens:" + type. It is billed with
+ * the call's identity (customer, product type, agent, session, trace, tool:
+ * those of the call's first event) so it passes the same product-type checks.
+ * All counts 0: nothing is added. The events go out with the call's own
+ * events, through whichever delivery_mode is set.
+ *
  * Every event: metricName (X-Aforo-Metric, metric_mappings__{p},
  * default_metric__{p}), quantity (quantity_header__{p}, default
  * X-Aforo-Quantity, else quantity_source, else 1), idempotencyKey (Apigee's
@@ -175,6 +192,103 @@ function jsonRpcErrors(body) {
     return out;
 }
 
+// ── LLM token usage from the upstream's response headers (section 9) ──
+// Order matters: the types are always listed INPUT, OUTPUT, CACHE_READ,
+// CACHE_WRITE, REASONING, as every Aforo component lists them.
+var TOKEN_TYPES = [
+    { type: 'INPUT', header: 'x-aforo-input-tokens', metric: 'Agent Input Tokens' },
+    { type: 'OUTPUT', header: 'x-aforo-output-tokens', metric: 'Agent Output Tokens' },
+    { type: 'CACHE_READ', header: 'x-aforo-cache-read-tokens', metric: 'Agent Cache Read Tokens' },
+    { type: 'CACHE_WRITE', header: 'x-aforo-cache-write-tokens', metric: 'Agent Cache Write Tokens' },
+    { type: 'REASONING', header: 'x-aforo-reasoning-tokens', metric: 'Agent Reasoning Tokens' }
+];
+var TOKEN_MODEL_HEADER = 'x-aforo-model';
+var TOKEN_PROVIDER_HEADER = 'x-aforo-model-provider';
+var TOKEN_MAX_MODEL = 128;
+var TOKEN_MAX_PROVIDER = 64;
+
+// A count header: a non-negative integer (digits only, after trimming), else 0.
+// A count too large for the ingestor is dropped later with the other checks.
+function tokenCount(name) {
+    var raw = aforoTrim(responseHeader(name));
+    if (raw === '') return 0;
+    if (/^[0-9]+$/.test(raw)) return Number(raw);
+    print('[aforo-metering] ignoring unusable ' + name + ' response header (not a non-negative integer): ' +
+        JSON.stringify(raw.substring(0, 40)));
+    return 0;
+}
+
+// The metric each token type bills to: the AI Agent defaults, then KVM
+// token_metrics, then token_metrics__{p}. Each is a JSON object
+// {"INPUT": "...", ...}; a type it leaves out, or names with an unusable
+// metric, keeps the earlier name.
+function tokenMetricNames() {
+    var names = {};
+    for (var i = 0; i < TOKEN_TYPES.length; i++) names[TOKEN_TYPES[i].type] = TOKEN_TYPES[i].metric;
+    var sources = [['token_metrics', aforoCfg('tokenMetrics')], ['token_metrics__{p}', aforoCfg('product.tokenMetrics')]];
+    for (var s = 0; s < sources.length; s++) {
+        var raw = sources[s][1];
+        if (!raw) continue;
+        var parsed = null;
+        try {
+            parsed = JSON.parse(raw);
+        } catch (e) {
+            parsed = null;
+        }
+        if (!parsed || typeof parsed !== 'object' || typeof parsed.length === 'number') {
+            print('[aforo-metering] ' + sources[s][0] + ' is not a JSON object; ignored');
+            continue;
+        }
+        for (var k in parsed) {
+            if (!Object.prototype.hasOwnProperty.call(parsed, k)) continue;
+            var type = aforoTrim(k).toUpperCase();
+            if (!Object.prototype.hasOwnProperty.call(names, type)) continue;
+            var metric = typeof parsed[k] === 'string' ? aforoCleanString(aforoTrim(parsed[k]), AFORO_MAX.metricName) : null;
+            if (metric) names[type] = metric;
+            else print('[aforo-metering] ' + sources[s][0] + ': unusable metric name for ' + type + '; ignored');
+        }
+    }
+    return names;
+}
+
+// model / provider: control characters percent-encoded, then cut to max.
+function tokenLabel(name, max) {
+    return aforoEscapedString(aforoTrim(responseHeader(name)), max);
+}
+
+// One event per token type with a count above 0, carrying the identity of
+// the call's first event (base) so it bills to the same customer, agent,
+// session, trace and tool. RESPONSE headers only, never the client's.
+function tokenEvents(base) {
+    var out = [];
+    var counts = [];
+    var any = false;
+    for (var i = 0; i < TOKEN_TYPES.length; i++) {
+        counts.push(tokenCount(TOKEN_TYPES[i].header));
+        if (counts[i] > 0) any = true;
+    }
+    if (!any) return out;
+    var names = tokenMetricNames();
+    var model = tokenLabel(TOKEN_MODEL_HEADER, TOKEN_MAX_MODEL);
+    var provider = tokenLabel(TOKEN_PROVIDER_HEADER, TOKEN_MAX_PROVIDER);
+    for (var j = 0; j < TOKEN_TYPES.length; j++) {
+        if (!(counts[j] > 0)) continue;
+        var ev = {};
+        for (var f in base) {
+            // executionDurationMs is a tool's run time: it stays on the tool's event.
+            if (Object.prototype.hasOwnProperty.call(base, f) && f !== 'executionDurationMs') ev[f] = base[f];
+        }
+        ev.metricName = names[TOKEN_TYPES[j].type];
+        ev.quantity = counts[j];
+        ev.idempotencyKey = requestId + ':tokens:' + TOKEN_TYPES[j].type;
+        ev.tokenType = TOKEN_TYPES[j].type;
+        if (model) ev.model = model;
+        if (provider) ev.provider = provider;
+        out.push(ev);
+    }
+    return out;
+}
+
 function traceContext() {
     return {
         traceparent: aforoCleanString(aforoStr('request.header.traceparent'), 128),
@@ -298,6 +412,12 @@ if (!skipReason) {
         if (!skipReason) events.push(plain);
     }
     if (!skipReason && events.length === 0) skipReason = 'nothing billable (no tools/call)';
+
+    // Token usage rides on a call that is billed: same customer and identity.
+    if (!skipReason) {
+        var tokens = tokenEvents(events[0]);
+        for (var tk = 0; tk < tokens.length; tk++) events.push(tokens[tk]);
+    }
 }
 
 // ── Common fields, then the checks the ingestor would apply ──
@@ -362,6 +482,7 @@ for (var i = 0; i < events.length && !skipReason; i++) {
     }
     if (product.aforoProductId) e.metadata.productId = product.aforoProductId;
     if (keyId) e.metadata.keyId = keyId;
+    if (e.tokenType) e.metadata.unit = 'tokens';
 
     var problem = '';
     for (var f in AFORO_MAX) {

@@ -2,8 +2,11 @@
 --
 -- handler.lua's log phase hands each JSON-encoded event to M.push(conf, json).
 -- Timers drain the buffer to the ingestor's batch endpoint (aforo_endpoint).
--- Nothing here runs on the request path except the push and the scheduling
--- checks next to it.
+-- LLM usage events (2.9.0) are pushed with a conf of their own -- the
+-- compound batch URL as aforo_endpoint and result_format = "compound" -- so
+-- they get their own buffer, batches of at most 500 and the compound answer
+-- (results[]). Nothing here runs on the request path except the push and the
+-- scheduling checks next to it.
 --
 -- Shared memory: the aforo_buffer dict (lua_shared_dict aforo_buffer 10m)
 -- holds events and delivery state only. Warning throttles and drop counters
@@ -100,6 +103,16 @@ local EVICT_BATCH = 16
 -- rather than as one oversized request.
 local MAX_BATCH_SIZE = 1000
 
+-- Compound destinations (LLM usage, 2.9.0): POST /api/v1/ingest/compound/batch
+-- takes at most 500 events, and answers results[] (one per event) instead of
+-- errors[]. A conf with result_format = "compound" is one; see
+-- compound_retries.
+local COMPOUND_MAX_BATCH = 500
+
+local function batch_limit(settings)
+    return settings.result_format == "compound" and COMPOUND_MAX_BATCH or MAX_BATCH_SIZE
+end
+
 -- Longest Retry-After (seconds) honoured on a 429 before the next attempt.
 -- The flush runs in a timer, so a longer wait would only hold later slices;
 -- past this the batch is re-buffered for a later flush instead.
@@ -153,9 +166,15 @@ end
 -- the other's key. The plugin's own id is deliberately not part of it: in
 -- DB-less mode a plugin on an unnamed route or service gets a new id on every
 -- configuration load, which would orphan its buffer on each reload.
+--
+-- The result format is part of a compound destination's key (2.9.0), so
+-- compound and plain events never share a buffer even when both are pointed
+-- at one URL by mistake. A plain destination's key is unchanged: buffers
+-- kept across an upgrade (the dict survives a reload) are still found.
 function M.key(conf)
+    local format = conf.result_format and ("\n" .. conf.result_format) or ""
     return KEY_PREFIX .. ngx.md5((conf.aforo_endpoint or "") .. "\n" .. (conf.tenant_id or "")
-        .. "\n" .. ngx.md5(conf.api_key or ""))
+        .. "\n" .. ngx.md5(conf.api_key or "") .. format)
 end
 
 -- ── Delivery settings, shared across workers ─────────────────
@@ -172,6 +191,7 @@ local function settings_of(conf)
         tenant_id         = conf.tenant_id,
         flush_interval_ms = conf.flush_interval_ms,
         flush_count       = conf.flush_count,
+        result_format     = conf.result_format,   -- nil (left out) for plain events
     }
 end
 
@@ -472,6 +492,70 @@ local function per_event_retries(batch, body)
     return retry
 end
 
+-- A compound result's errors as one line.
+local function errors_text(errors)
+    if type(errors) == "string" and errors ~= "" then return errors end
+    if type(errors) ~= "table" then return "no reason given" end
+    local parts = {}
+    for _, e in ipairs(errors) do
+        if type(e) == "string" then
+            parts[#parts + 1] = e
+        elseif type(e) == "table" then
+            parts[#parts + 1] = type(e.message) == "string" and e.message or (cjson.encode(e) or "")
+        end
+    end
+    return #parts > 0 and table.concat(parts, "; ") or "no reason given"
+end
+
+-- A 2xx from /api/v1/ingest/compound/batch (aforo-metering-sdks
+-- contract/TRANSPORT-SPEC.md, "Compound batches"): results[i] answers event
+-- i, inside the platform envelope ({"success", "data": {"results": [...]}})
+-- or bare.
+--   retryable true            sent again, same correlation id (the ingestor
+--                             dedupes the measurements it already stored)
+--   success false, not retryable   dropped and logged ("ingestor_rejected")
+--   otherwise                 done
+-- results missing, or not one per event: the batch rules (per_event_retries).
+-- The top-level failed counts compound events, not unnamed ones; not read.
+local function compound_retries(batch, body)
+    local resp = cjson.decode(body or "")
+    local results
+    if type(resp) == "table" then
+        local d = type(resp.data) == "table" and resp.data or resp
+        results = type(d.results) == "table" and d.results or nil
+    end
+    if not results or #results ~= #batch then
+        return per_event_retries(batch, body)
+    end
+
+    local retry, rejected = {}, {}
+    for i, res in ipairs(results) do
+        if type(res) == "table" then
+            if res.retryable == true then
+                retry[#retry + 1] = batch[i]
+            elseif res.success == false then
+                rejected[#rejected + 1] = errors_text(res.errors)
+            end
+        end
+    end
+
+    if #rejected > 0 then
+        record_drop("ingestor_rejected", #rejected)
+        local sample = {}
+        for i = 1, math.min(3, #rejected) do sample[i] = rejected[i] end
+        log_throttled("err", "ingest_compound_rejected", 60,
+            "[aforo-metering] The ingestor rejected ", #rejected, " of ", #batch,
+            " LLM usage event(s); dropped, not retried. First reasons: ",
+            table.concat(sample, " | "), ". Repeats suppressed for 60s.")
+    end
+    if #retry > 0 then
+        log_throttled("warn", "ingest_compound_retry", 60,
+            "[aforo-metering] The ingestor could not store ", #retry, " of ", #batch,
+            " LLM usage event(s); they are kept and sent again. Repeats suppressed for 60s.")
+    end
+    return retry
+end
+
 -- POST one batch. Returns:
 --   "sent", retry   2xx; retry = events the ingestor could not store this time
 --   "split"         400 or 413 on a batch of several events: try it in halves
@@ -517,6 +601,9 @@ local function send_batch(settings, batch, timeout_ms, attempts, on_fail)
 
         if res and res.status >= 200 and res.status < 300 then
             kong.log.info("[aforo-metering] Flushed ", #batch, " events to Aforo (status=", res.status, ")")
+            if settings.result_format == "compound" then
+                return "sent", compound_retries(batch, res.body)
+            end
             return "sent", per_event_retries(batch, res.body)
         end
 
@@ -744,8 +831,9 @@ local function drain(dict, bkey, settings)
     local ctx = { settings = settings, started = ngx.now(),
                   timeout_ms = SEND_TIMEOUT_MS, attempts = SEND_ATTEMPTS,
                   on_fail = function() mark_failing(dict, bkey) end }
-    for _ = 1, math.ceil(MAX_BUFFER_SIZE / MAX_BATCH_SIZE) do
-        local popped = pop_batch(dict, bkey, MAX_BATCH_SIZE)
+    local limit = batch_limit(settings)
+    for _ = 1, math.ceil(MAX_BUFFER_SIZE / limit) do
+        local popped = pop_batch(dict, bkey, limit)
         if #popped == 0 then break end
         local batch = drop_expired(dict, settings, popped)
 
@@ -795,7 +883,7 @@ local function drain(dict, bkey, settings)
             end
             return
         end
-        if #popped < MAX_BATCH_SIZE then return end
+        if #popped < limit then return end
     end
 end
 
@@ -805,7 +893,7 @@ end
 -- :pending / :kick markers go too: they stood for timers that die with this
 -- worker, and left in place they kept the new workers from re-arming.
 local function shutdown_send(dict, bkey, settings)
-    local batch = drop_expired(dict, settings, pop_batch(dict, bkey, MAX_BATCH_SIZE))
+    local batch = drop_expired(dict, settings, pop_batch(dict, bkey, batch_limit(settings)))
     if #batch == 0 then return end
     local ctx = { settings = settings, started = ngx.now(), no_split = true,
                   timeout_ms = SHUTDOWN_SEND_TIMEOUT_MS, attempts = 1 }
@@ -1017,6 +1105,7 @@ function M.flush(premature, conf, immediate)
 end
 
 M.MAX_BUFFER_SIZE = MAX_BUFFER_SIZE
+M.COMPOUND_MAX_BATCH = COMPOUND_MAX_BATCH
 M.HELD_MAX_EVENTS = HELD_MAX_EVENTS
 M.MAX_EVENT_BYTES = MAX_EVENT_BYTES
 M.CONF_TTL = CONF_TTL

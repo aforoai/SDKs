@@ -6,7 +6,7 @@ Two Apigee shared flows that meter every call to your API in Aforo, enforce your
 - **`aforo-metering`** on the environment's **PostProxyFlowHook**: builds the call's usage events and sends them to Aforo.
 - **`pubsub-forwarder/`** (optional, for `delivery_mode = pubsub`): a Cloud Run service that reads the events from Pub/Sub and delivers them in batches, so an ingest outage loses nothing.
 
-**Version:** 3.2.0 · Apache-2.0 · [Changelog](CHANGELOG.md) · [User guide](USER_GUIDE.md)
+**Version:** 3.3.0 · Apache-2.0 · [Changelog](CHANGELOG.md) · [User guide](USER_GUIDE.md)
 
 Target: **Apigee X and hybrid** (`apigee.googleapis.com/v1/organizations/{org}`). The bundles use only policies Apigee Edge also has, but they are built and documented for X. Apigee bundles have no version field, so the version lives in [`VERSION`](VERSION).
 
@@ -70,6 +70,21 @@ Every event carries `customerId`, `metricName`, `quantity`, `idempotencyKey` (Ap
 | `X-Aforo-Session-Id` | session (AI_AGENT, MCP_SERVER), at most 64 characters |
 | `X-Aforo-Trace-Id` | goal / trace (AGENTIC_API), at most 128 characters |
 | `Mcp-Session-Id` | MCP's own session header; the MCP session when `X-Aforo-Session-Id` is absent |
+| `x-aforo-input-tokens`, `x-aforo-output-tokens`, `x-aforo-cache-read-tokens`, `x-aforo-cache-write-tokens`, `x-aforo-reasoning-tokens` (3.3.0) | LLM token usage of this call, see [LLM token usage](#llm-token-usage-330) |
+| `x-aforo-model` (3.3.0) | the model those tokens were used on, at most 128 characters (longer is cut) |
+| `x-aforo-model-provider` (3.3.0) | its provider (`openai`, `anthropic`, `google`, ...), at most 64 characters (longer is cut) |
+
+### LLM token usage (3.3.0)
+
+An upstream that knows the token usage of its answer (an LLM proxy, an agent backend) reports it in response headers, the gateway header contract every Aforo gateway reads (aforo-metering-sdks `contract/LLM-USAGE-SPEC.md`, section 9). The counts are already disjoint: a token is counted under one type only (cached input tokens are `cache-read`, not `input`; reasoning tokens are `reasoning`, not `output`).
+
+- A count header that is missing, empty or not a non-negative integer (`-5`, `12.5`, `1e3`) reads as 0; an unusable value is logged. A count of 100000000000000 or more is dropped, as any quantity the ingestor would refuse.
+- Each type with a count above 0 adds one event to the call's events, in the order `INPUT`, `OUTPUT`, `CACHE_READ`, `CACHE_WRITE`, `REASONING`. All counts 0: no token event.
+- A token event has `tokenType`, `quantity` = the count, `model` and `provider` (when the upstream sends them), `metricName` from `token_metrics__{p}`, else `token_metrics`, else `Agent Input Tokens`, `Agent Output Tokens`, `Agent Cache Read Tokens`, `Agent Cache Write Tokens`, `Agent Reasoning Tokens`, `metadata.unit` = `tokens`, and `idempotencyKey` = `{messageid}:tokens:{TYPE}`.
+- It bills to the same customer as the call and carries the call's identity (product type, `agentId`, `sessionId`, `traceId`; for MCP_SERVER the first `tools/call`'s `toolName`), so it passes the same checks; `executionStatus`, `statusCode` and the other common fields are the call's. A call that is not billed (excluded, refused, no verified customer, an MCP request without `tools/call`) bills no tokens.
+- The events go out with the call's own events, in the same request or Pub/Sub message, so every `delivery_mode` treats them like the call's.
+- Each metric must exist in the tenant's Aforo catalog; an unknown metric is refused by the ingestor for that event only (logged with `delivery_mode = sync`).
+- Request headers are never read: a client cannot report tokens.
 
 ## Configuration: KVM `aforo-metering-config`
 
@@ -93,6 +108,7 @@ Organization scope. Apigee X encrypts it, and the flows read every value into `p
 | `exclude_status_codes` | `401,403,429` | statuses never metered; `none` excludes nothing |
 | `include_metadata` | `true` | `false` keeps only `metadata.endpoint_path` |
 | `quantity_source` | `1` | `1`, a fixed number, or `response_size` |
+| `token_metrics` (3.3.0) | the AI Agent token units | JSON object naming the metric of each LLM token type, `{"INPUT": "Agent Input Tokens", "OUTPUT": "...", "CACHE_READ": "...", "CACHE_WRITE": "...", "REASONING": "..."}`; a type left out keeps its default. See [LLM token usage](#llm-token-usage-330). |
 | `jwt_validation_enabled` | off | `true`: also require an Aforo JWT (`Authorization: Bearer`), checked against `aforo_jwks_uri`, `aforo_jwt_issuer` and `jwt_audience` (all required), issued for `tenant_id`. Claims go upstream as `X-Customer-Id`, `X-Tenant-Id`, `X-Key-Id`, `X-Scopes`, `X-Environment`, and `key_id` goes into `metadata.keyId`. The billed customer stays the app attribute. See [Token revocation](#token-revocation). |
 | `jwt_audience` (3.2.0) | none | required with `jwt_validation_enabled`: the `aud` the JWT must carry, `https://api.aforo.ai` for Aforo's OAuth access tokens (organization-service `AFORO_OAUTH_TOKEN_AUDIENCE`). Exact match; one value. Another `aud`, none, or this key unset: 401, not metered (G326). |
 | `aforo_org_service_url` | none | org-service https base URL reachable from Apigee (for example `https://org.aforo.ai`), for the JWT revocation check. Required when `jwt_validation_enabled` is on and `jti_check_enabled` is not `false`; without it, or with an `http://` URL, every check counts as no answer. |
@@ -117,6 +133,7 @@ Organization scope. Apigee X encrypts it, and the flows read every value into `p
 | `enforce_quota__{p}` | `true` runs the pre-flight quota check |
 | `aforo_product_id__{p}` | the Aforo product id, sent as `metadata.productId` |
 | `status_outcomes__{p}` | JSON `{"404": "VALIDATION_FAILED"}` |
+| `token_metrics__{p}` (3.3.0) | as `token_metrics`, for this product; wins over it per type |
 
 An API product with none of `product_type__`, `default_metric__` and `metric_mappings__` is not Aforo's: its calls go through unmetered.
 

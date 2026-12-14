@@ -2,7 +2,7 @@
 
 A Kong Gateway plugin that captures API usage events in Kong's `log` phase and batch-forwards them to Aforo for billing and analytics. Metering runs after the response is sent, so it adds no latency to the request path.
 
-**Version:** 2.8.6 · Apache-2.0 · [Changelog](CHANGELOG.md) · [User guide](USER_GUIDE.md)
+**Version:** 2.9.0 · Apache-2.0 · [Changelog](CHANGELOG.md) · [User guide](USER_GUIDE.md)
 
 ## Install
 
@@ -27,7 +27,7 @@ cd SDKs/aforo-gateway-plugins/kong
 luarocks install lua-resty-http
 
 # 3. Build + install the plugin from the rockspec in this folder
-luarocks make kong-plugin-aforo-metering-2.8.6-1.rockspec
+luarocks make kong-plugin-aforo-metering-2.9.0-1.rockspec
 ```
 
 Then tell Kong to load it and reserve the shared memory it uses. In `kong.conf`:
@@ -83,6 +83,10 @@ On Kong Konnect, the plugin runs on your data plane nodes; Konnect is the contro
   Upload `schema.lua` as a custom plugin schema (Konnect API `POST /v2/control-planes/{id}/core-entities/plugin-schemas`
   with `{"lua_schema": "<schema.lua>"}`, or the Konnect UI). Aforo does this when you connect Konnect
   in Aforo.
+- **Upgrading:** update every data plane first, then the control plane's schema. A control plane writes the
+  defaults of new fields into every stored config, and a data plane on an older plugin refuses the whole
+  configuration over a field it does not know. The schema Aforo uploads does not have the 2.9.0 `llm_*`
+  fields yet, so LLM usage cannot be turned on for a control plane connected through Aforo.
 
 ## Quickstart
 
@@ -183,6 +187,30 @@ With `preflight_quota_enabled`, the access phase asks the ingestor's `POST /api/
 - **Held calls** (2.8.6): the check asks the ingestor to hold a batch of `preflight_quota_batch` calls (default 10). Under a hard limit on a call count the ingestor answers `heldCalls`, and that answer then serves at most that many requests (counted with an atomic `incr` in `aforo_cache`, shared by all workers; unspent ones are dropped after 30 s, inside the ingestor's 120 s hold), never by time. Before, one `ALLOW` was reused by every worker for `preflight_quota_cache_ttl_ms` while it had held one call, so under load more calls went through than the limit. An answer without `heldCalls` (an older ingestor, a rule that is not a count) is cached by time as before. Needs usage-ingestor #168 for `heldCalls`.
 - **Circuit breaker** (2.8.0): after `preflight_quota_breaker_threshold` (5) failures in a row the check is not called for `preflight_quota_breaker_cooldown_s` (10 s) and the fail mode applies at once, so an outage does not cost each request the full timeout. Then one request probes; success closes the breaker, failure opens it again. Shared by all workers, per quota-check URL and tenant. `0` turns it off.
 
+## LLM usage (2.9.0)
+
+On a route to an LLM provider, `llm_usage_enabled: true` meters each provider response as **one compound event** with its token counts, sent to `POST /api/v1/ingest/compound/batch`. The upstream needs no change. The rules are shared with Aforo's Node and Python wrappers and the other gateway plugins: aforo-metering-sdks `contract/LLM-USAGE-SPEC.md`.
+
+| Upstream API | Read from |
+|---|---|
+| OpenAI Chat Completions (also Azure OpenAI and OpenAI-compatible servers) | `usage`; streamed: the usage chunk (only sent when the client asks with `stream_options.include_usage`) |
+| OpenAI Responses | `usage`; streamed: `response.completed` / `incomplete` / `failed` |
+| Anthropic Messages | `usage`; streamed: `message_start`, then the final `message_delta` |
+| Google Gemini `generateContent` / `streamGenerateContent` | `usageMetadata` (latest wins), SSE or the JSON-array form |
+
+The API is recognised by the provider's own markers in the answer, not the path, so a route that rewrites paths still works: `object` `chat.completion` (`chat.completion.chunk` in a stream), `object` `response` (`response.*` events in a stream), `type` `message` with `role` `assistant` (Anthropic's `message_start`, `content_block_*`, `message_delta` and `message_stop` events in a stream), or Gemini's `usageMetadata` or a candidate with `content.parts`. Any other answer on the route is not an LLM answer and sends nothing, not even an estimate: a search API's `{"candidates":[…]}` or a ticketing API's `{"type":"message"}` is never billed as tokens. An OpenAI-compatible server that leaves out `object` is not read either; have it send the `x-aforo-*-tokens` headers. A background Responses answer that is still `queued` or `in_progress` sends nothing: OpenAI bills it when it completes, and fetching the finished response later is not metered. Counts are **disjoint**: one token counts under exactly one of `INPUT` (without cache reads and writes), `OUTPUT` (without reasoning), `CACHE_READ`, `CACHE_WRITE`, `REASONING`; each becomes a measurement with its own metric (`llm_*_metric`, default the AI Agent units `Agent Input Tokens` etc.), in that order, and zero counts are left out. An answer with no counts sends nothing.
+
+- **The event:** `correlationId` is a UUID v5 of `<provider>:<response id>` when the service's host is one of the providers' own (`api.openai.com`, `*.openai.azure.com`, `*.cognitiveservices.azure.com`, `api.anthropic.com`, `generativelanguage.googleapis.com`, `aiplatform.googleapis.com`, `*-aiplatform.googleapis.com`) or is listed in `llm_trusted_response_id_hosts`, so a redelivered log line, a resend, or an SDK wrapper metering the same response dedupe at the ingestor. For any other host, and when the response has no id, it is a UUID v5 of Kong's request id, so the same request never gives two ids and two requests never share one. The reason: some OpenAI-compatible servers reuse response ids (old Ollama answered `chatcmpl-0` to `chatcmpl-998`), and keyed by such an id a later call would be dropped by the ingestor as a duplicate, unbilled. If your service points at a Kong upstream (load balancer) in front of a provider, its host is the upstream's name: list that name to keep deduplication with the SDK wrappers. `metadata.response_id` is sent either way. `customerId` comes from the usual [customer identity](#customer-identity); no identity, no event. `model` and `provider` are the ones the response reports; `productType` is `llm_product_type` (default `API`: the ingestor needs a product type on every event). `metadata` carries `llm_api`, `response_id`, `stream`, `service_tier`, `agent_id` (from `agent_id_header`, else `agent_id`), and `session_id` / `trace_id` from the `X-Aforo-Session-Id` / `X-Aforo-Trace-Id` **response** headers. Prompt and completion text are never sent.
+- **Streams pass through untouched.** Each chunk is read as it goes by, never held or changed; only counts and character totals are kept. The event is built in the log phase.
+- **A stream that did not finish** is billed from what it reported plus an estimate (`ceil(characters / 4)`) for the input or output count that never arrived, marked `metadata.tokens_estimated: true` with `tokens_estimated_reason`. The output estimate counts the text, refusals, tool-call arguments and Anthropic thinking text the stream delivered (Anthropic's `output_tokens` includes thinking); Gemini's thought parts are left out, because Gemini reports them separately. Reasons: `aborted` (the client went away), `timeout` (the upstream sent nothing for the service's `read_timeout`), `error` (the provider sent an error mid-stream), `no_usage` (it finished without counts, e.g. an OpenAI stream without `include_usage`). Cache and reasoning counts are never estimated. A non-2xx answer is never estimated.
+- **The upstream's own counts win.** When at least one of `x-aforo-input-tokens`, `x-aforo-output-tokens`, `x-aforo-cache-read-tokens`, `x-aforo-cache-write-tokens` or `x-aforo-reasoning-tokens` holds a non-negative integer (the counts are already disjoint), the headers are used instead of the body, with `x-aforo-model` and `x-aforo-model-provider`. A header that holds no count (`n/a`, `-1`, empty) reads as 0, and when none holds one the body is read as usual. These headers are read on any answer, LLM-shaped or not.
+- **Compressed answers cannot be read,** so the plugin asks the upstream for `Accept-Encoding: identity` (`llm_usage_identity_encoding`, default on). The client then gets the answer uncompressed. With it off, a compressed answer is metered from the headers only.
+- **Large answers:** a non-streamed answer (or one stream event) over `llm_usage_max_body_bytes` (default 1 MiB) is not kept whole; its first and last 64 KiB, which hold the ids and the usage, are read.
+- **Delivery:** its own buffer per destination, batches of at most 500, the same retry, back-off and drop rules as other events. The ingestor answers each event: one it could not store is sent again with the same id; one it rejected is dropped and counted as `ingestor_rejected`.
+- **The request's own event** (`default_metric` / `metric_mappings`) is still sent, so a per-call fee and token usage can both be billed. `llm_usage_request_event: false` sends only the token event.
+
+Minimal config: `llm_usage_enabled: true`, plus `aforo_endpoint`, `api_key`, `tenant_id`, and catalog metrics named like the `llm_*_metric` settings. To bill the tokens as AI Agent usage, set `llm_product_type: AI_AGENT` together with `agent_id_header` (or `agent_id`) and `session_id_header`: the ingestor refuses AI_AGENT events without an agent and a session.
+
 ## Configuration
 
 Every option lives under `config.*`. `aforo_endpoint`, `api_key`, and `tenant_id` are required; the rest have defaults.
@@ -259,6 +287,14 @@ Every option lives under `config.*`. `aforo_endpoint`, `api_key`, and `tenant_id
 | `preflight_quota_prepaid_fail_closed` | boolean | `true` | 2.8.3. On error, timeout, non-200 or an open breaker, answer 503 to a customer the ingestor last reported as prepaid, even with `preflight_quota_fail_open=true`. `false` applies `preflight_quota_fail_open` to everyone, as before 2.8.4. See [Pre-flight quota check](#pre-flight-quota-check). |
 | `preflight_quota_breaker_threshold` | integer | `5` | Failures in a row that open the quota-check circuit breaker. `0` turns it off. |
 | `preflight_quota_breaker_cooldown_s` | integer | `10` | Seconds the breaker stays open before one request probes again. |
+| `llm_usage_enabled` | boolean | `false` | Meter LLM provider responses as token usage. See [LLM usage](#llm-usage-290). |
+| `llm_usage_endpoint` | string | origin of `aforo_endpoint` + `/api/v1/ingest/compound/batch` | Compound batch endpoint for LLM usage events. |
+| `llm_usage_request_event` | boolean | `true` | With `llm_usage_enabled`, still send the per-request event. `false`: only the token event. |
+| `llm_usage_identity_encoding` | boolean | `true` | Send `Accept-Encoding: identity` upstream so the usage can be read. `false`: compressed answers are metered from `x-aforo-*-tokens` headers only. |
+| `llm_usage_max_body_bytes` | integer | `1048576` | Past this (64 KiB–64 MiB), a non-streamed answer or one stream event is read from its first and last 64 KiB only. |
+| `llm_trusted_response_id_hosts` | array | `[]` | Extra service hosts whose LLM response ids are unique per call, so they key the event's `correlationId`. The providers' own hosts (`api.openai.com`, `*.openai.azure.com`, `*.cognitiveservices.azure.com`, `api.anthropic.com`, `generativelanguage.googleapis.com`, `aiplatform.googleapis.com`, `*-aiplatform.googleapis.com`) need no entry. An entry is a host name, or `*` followed by a suffix (`*.example.com` matches one or more labels before `.example.com`); any case. See [LLM usage](#llm-usage-290). |
+| `llm_product_type` | string | `API` | `productType` on LLM usage events (trimmed, upper-cased). `AI_AGENT` also needs an agent and a session per call (see above). |
+| `llm_input_metric` / `llm_output_metric` / `llm_cache_read_metric` / `llm_cache_write_metric` / `llm_reasoning_metric` | string | `Agent Input Tokens` / `Agent Output Tokens` / `Agent Cache Read Tokens` / `Agent Cache Write Tokens` / `Agent Reasoning Tokens` | Metric per token type. |
 | `exclude_paths` | array | `["/health","/ready","/metrics"]` | Paths skipped from metering. An entry matches that path and anything below it: `/health` skips `/health` and `/health/live`, not `/healthcare`. |
 | `exclude_status_codes` | array | `[401,403,429]` | Status codes skipped from metering. Keep 401 and 403 in it when `key-auth` / `acl` sit in front: their refusals happen before this plugin runs. Separately, a request this plugin refuses itself (JWT 401, a key not bought for this product 403, rate-limit or margin-guard 429, pre-flight quota 429/503) is never metered, whatever this list says. |
 
@@ -291,7 +327,7 @@ Counters live in the `aforo_cache` shared dict (`aforo_buffer` when `aforo_cache
 |---|---|
 | `buffer_overflow` | No room: a buffer at its 10,000-event cap, a refused destination past its newest 500, or a full `aforo_buffer` dict (oldest events of failing destinations are evicted first). |
 | `rejected` | The ingestor refused a whole batch with a 4xx other than 401/403/404/408/429, or a single event with 400/413. |
-| `ingestor_rejected` | The ingestor accepted the batch and refused individual events, e.g. a metric name that is not in your catalog. |
+| `ingestor_rejected` | The ingestor accepted the batch and refused individual events, e.g. a metric name that is not in your catalog (for LLM usage events: an entry of the answer with `success: false` that is not `retryable`). |
 | `expired` | Buffered longer than 72 hours, which the ingestor no longer accepts. |
 | `too_large` | One encoded event over 16 KiB. |
 | `invalid_field` | An identity field (customer, metric, agent, session, trace, gRPC / GraphQL / WebSocket names) the ingestor would refuse: not valid text, or over its length limit. |
@@ -303,6 +339,7 @@ Step-by-step from install to a verified event in Aforo: see [USER_GUIDE.md](USER
 
 ## What this doesn't cover
 
+- **LLM usage: what is not captured.** Anthropic's server-side fallback (`usage.iterations[]`): only the final attempt's usage is metered. Gemini automatic function calling happens in the client SDK, so each request it makes passes Kong and is metered on its own. An OpenAI stream the client sent without `stream_options.include_usage` carries no counts: it is estimated (`no_usage`); the plugin does not change the request to add it. Responses that are not JSON or `text/event-stream`, and compressed responses without `x-aforo-*-tokens` headers, are not metered. An upstream connection reset mid-stream looks like a client leaving, so it is reported `aborted`, not `error`.
 - **JWT revocation checks fail closed.** With `jwt_validation_enabled=true` the signature is always verified, with the key from `jwt_jwks_uri` or `jwt_public_key` (using `resty.openssl`, which ships with Kong; no extra library). A token that does not verify is rejected, and so is one whose `kid` the JWKS does not have. If the issuer replaces its key but keeps the `kid`, the first token that fails triggers one refetch of the JWKS (at most every 30 seconds). The jti blocklist and client revocation live in Redis: if Redis is unreachable, or answers with an error such as `NOAUTH`, the request is refused with 503 unless `jti_redis_fail_mode = open`, which lets it through and logs a warning.
 - **JWKS needs https and a reachable issuer.** Without `jwt_public_key` as a fallback, a token signed before the first successful JWKS fetch is rejected (401), and so is every token once the last good set is more than 24 h old.
 - **An unknown metric name is only detected by the ingestor.** The plugin cannot see your catalog. Those events come back refused in the batch response and are counted as `ingestor_rejected`; they are not retried.

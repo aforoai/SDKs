@@ -8,8 +8,8 @@
  *   1. Decode and parse JWT header + claims
  *   2. Fetch JWKS from AFORO_JWKS_URI (cached per Lambda warm instance)
  *   3. Verify RS256 signature with the matching key (kid lookup)
- *   4. Check exp (expiry), iss (issuer), aud (when AFORO_JWT_AUDIENCE is set),
- *      tenant_id == AFORO_TENANT_ID
+ *   4. Check exp (expiry), iss (issuer), aud (against AFORO_JWT_AUDIENCE,
+ *      required since 2.8.0), tenant_id == AFORO_TENANT_ID
  *   5. Check jti blocklist in Redis: key `jti:blocked:{jti}` — exists = revoked
  *   6. Check client-level revocation in Redis: key `jti:client:{keyId}` — exists = all tokens revoked
  *   7. When AFORO_ROUTE_SCOPES is set: the token must hold every scope the
@@ -24,8 +24,8 @@
  *   offering_ids   — array of offering IDs the token is scoped to
  *   subscription_ids — array of subscription IDs
  *   scopes         — space-separated scope string (or array)
- *   aud            — audience, a string or an array (checked only when
- *                    AFORO_JWT_AUDIENCE is set)
+ *   aud            — audience, a string or an array; must name one of
+ *                    AFORO_JWT_AUDIENCE
  *   environment    — "live" | "sandbox"
  *   exp            — expiry (Unix timestamp)
  *   jti            — unique token ID (for blocklist check)
@@ -42,11 +42,20 @@
  *   AFORO_JWT_ISSUER    — Required iss claim (default: https://auth.aforo.ai)
  *   AFORO_JWT_ISSUER_CHECK_DISABLED — "true" skips the issuer check (logged once
  *                         per container). Any other value keeps it.
- *   AFORO_JWT_AUDIENCE  — Comma-separated accepted audiences. When set, the
- *                         token's aud (string or array) must name one of them,
- *                         else Deny (INVALID_AUDIENCE). Unset: aud is not
- *                         checked (logged once per container). Same meaning
+ *   AFORO_JWT_AUDIENCE  — Comma-separated accepted audiences (required since
+ *                         2.8.0). The token's aud (string or array) must name
+ *                         one of them, else Deny (INVALID_AUDIENCE). Aforo's
+ *                         issuer writes https://api.aforo.ai unless
+ *                         organization-service's AFORO_OAUTH_TOKEN_AUDIENCE
+ *                         says otherwise. Unset or blank → every request is
+ *                         denied (AUDIENCE_NOT_CONFIGURED), unless
+ *                         AFORO_JWT_AUDIENCE_CHECK_DISABLED=true. Same meaning
  *                         as the Kong plugin's jwt_audience.
+ *   AFORO_JWT_AUDIENCE_CHECK_DISABLED — "true" skips the aud check while
+ *                         AFORO_JWT_AUDIENCE is unset (logged once per
+ *                         container). Any other value keeps it. Ignored when
+ *                         AFORO_JWT_AUDIENCE is set. Same meaning as Kong's
+ *                         jwt_audience_check_disabled.
  *   AFORO_JWT_AUDIENCE_ALLOW_MISSING — "true" accepts a token with no aud
  *                         claim while AFORO_JWT_AUDIENCE is set (rollout
  *                         only). A token with a wrong aud is still denied.
@@ -316,7 +325,8 @@ function issuerCheckDisabled() {
 // Audience (aud)
 // ────────────────────────────────────────────────────────────
 
-let warnedAudienceUnset = false;
+let warnedAudienceDisabled = false;
+let warnedAudienceNotConfigured = false;
 
 /** Accepted audiences from AFORO_JWT_AUDIENCE (comma-separated); [] when unset. */
 function acceptedAudiences() {
@@ -326,27 +336,49 @@ function acceptedAudiences() {
         .filter(Boolean);
 }
 
+function audienceCheckDisabled() {
+    return String(process.env.AFORO_JWT_AUDIENCE_CHECK_DISABLED || '').trim().toLowerCase() === 'true';
+}
+
 function audienceAllowMissing() {
     return String(process.env.AFORO_JWT_AUDIENCE_ALLOW_MISSING || '').trim().toLowerCase() === 'true';
 }
 
 /**
- * With AFORO_JWT_AUDIENCE set, the token's aud (a string or an array of
- * strings) must name one of the accepted audiences. A token with no aud claim
- * is denied unless AFORO_JWT_AUDIENCE_ALLOW_MISSING=true; a token whose aud
- * names none of them is always denied. Unset: no check, logged once per
- * container. Throws an Error with code INVALID_AUDIENCE.
+ * The token's aud (a string or an array of strings) must name one of the
+ * audiences in AFORO_JWT_AUDIENCE, which is required since 2.8.0 (G326):
+ *
+ *   - unset or blank: every token is denied with AUDIENCE_NOT_CONFIGURED,
+ *     unless AFORO_JWT_AUDIENCE_CHECK_DISABLED=true skips the check on
+ *     purpose (logged once per container);
+ *   - a token with no aud claim is denied unless
+ *     AFORO_JWT_AUDIENCE_ALLOW_MISSING=true;
+ *   - a token whose aud names none of them is always denied.
+ *
+ * Throws an Error with code INVALID_AUDIENCE or AUDIENCE_NOT_CONFIGURED.
  *
  * @param {object} claims
  */
 function checkAudience(claims) {
     const accepted = acceptedAudiences();
     if (accepted.length === 0) {
-        if (!warnedAudienceUnset) {
-            warnedAudienceUnset = true;
-            console.warn('Authorizer: AFORO_JWT_AUDIENCE is not set — the aud claim is not checked');
+        if (audienceCheckDisabled()) {
+            if (!warnedAudienceDisabled) {
+                warnedAudienceDisabled = true;
+                console.warn('Authorizer: AFORO_JWT_AUDIENCE_CHECK_DISABLED=true — the aud claim is not checked');
+            }
+            return;
         }
-        return;
+        if (!warnedAudienceNotConfigured) {
+            warnedAudienceNotConfigured = true;
+            console.error('Authorizer: AFORO_JWT_AUDIENCE is not set — every request is denied '
+                + '(AUDIENCE_NOT_CONFIGURED). Set it to the audience your issuer writes '
+                + '(Aforo: https://api.aforo.ai), or set AFORO_JWT_AUDIENCE_CHECK_DISABLED=true '
+                + 'to skip the check.');
+        }
+        const err = new Error('AFORO_JWT_AUDIENCE is not set');
+        err.code = 'AUDIENCE_NOT_CONFIGURED';
+        throw err;
     }
     const aud = claims.aud;
     if (aud === undefined || aud === null) {
@@ -795,7 +827,8 @@ module.exports._test = {
     requiredScopesFor,
     checkAudience,
     reset() {
-        warnedAudienceUnset = false;
+        warnedAudienceDisabled = false;
+        warnedAudienceNotConfigured = false;
         resetRouteScopes();
         jwksCache = null;
         jwksCacheExpiry = 0;

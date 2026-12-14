@@ -27,9 +27,11 @@
       aforo-api-key             optional. When the variable is absent the
                                 Named Value aforo-api-key is used (it must
                                 exist). Sent as X-API-Key.
-      aforo-customer-id         the Aforo customer. Absent: the APIM
-                                subscription id. Empty, over 64 characters,
-                                or no subscription: the check is skipped.
+      aforo-customer-id         the Aforo customer. Absent: the APIM user
+                                when its id is "aforo-" + the customer id
+                                (2.6.0), else the APIM subscription id.
+                                Empty, over 64 characters, or no
+                                subscription: the check is skipped.
                                 Never the subscription key, which is a
                                 credential.
 
@@ -61,7 +63,10 @@
 <fragment>
     <set-variable name="aforo-preflight-customer" value="@{
         var c = "";
+        var u = context.User != null ? context.User.Id : "";
+        if (u == null) { u = ""; }
         if (context.Variables.ContainsKey("aforo-customer-id")) { c = Convert.ToString(context.Variables["aforo-customer-id"]); }
+        else if (u.StartsWith("aforo-", StringComparison.Ordinal) && u.Length > 6 && u.Length <= 70) { c = u.Substring(6); }
         else if (context.Subscription != null) { c = context.Subscription.Id; }
         if (c == null) { c = ""; }
         c = c.Trim();

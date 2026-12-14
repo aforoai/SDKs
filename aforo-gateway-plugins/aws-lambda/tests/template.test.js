@@ -204,5 +204,127 @@ assert(paramDefault('AuthorizerRouteScopes') === '', 'no route map unless one is
 assert(/Condition: CreateApiGatewayAuthorizer/.test(block('KeyAuthorizerId')), 'KeyAuthorizerId output when the authorizer is created');
 assert(!/\b840\b/.test(T.replace(/^\s*#.*$/gm, '').replace(/840 s once recommended/g, '')), 'no 840 s TTL anywhere');
 
+console.log('\n2.9.0: the authorizer checks the product');
+assert(paramDefault('AforoProductId') === '', 'AforoProductId is empty by default (no product check, as before)');
+assert(/AFORO_PRODUCT_ID: !Ref AforoProductId\b/.test(authorizer), 'authorizer function gets AFORO_PRODUCT_ID');
+
+console.log('\nG326 (2.8.0): the authorizer checks the token audience');
+assert(paramDefault('AforoJwtAudience') === 'https://api.aforo.ai', 'AforoJwtAudience defaults to the audience Aforo\'s issuer writes');
+assert(/AFORO_JWT_AUDIENCE: !Ref AforoJwtAudience\b/.test(authorizer), 'authorizer function gets AFORO_JWT_AUDIENCE');
+assert(/AFORO_JWT_AUDIENCE_CHECK_DISABLED: !Ref AforoJwtAudienceCheckDisabled/.test(authorizer), 'authorizer function gets the opt-out');
+assert(/AFORO_JWT_AUDIENCE_ALLOW_MISSING: !Ref AforoJwtAudienceAllowMissing/.test(authorizer), 'authorizer function gets the rollout switch');
+for (const name of ['AforoJwtAudienceCheckDisabled', 'AforoJwtAudienceAllowMissing']) {
+    assert(/Default: 'false'/.test(block(name)), `${name} is off by default`);
+    assert(/AllowedValues: \['true', 'false'\]/.test(block(name)), `${name} is true or false`);
+}
+
+console.log('\n2.9.0: the metering proxy enforces the Aforo limit (429), off by default');
+const proxyFn = block('AforoMeteringProxyFunction');
+const proxyEnv = (name) => new RegExp(`^\\s+${name}: `, 'm').test(proxyFn);
+assert(paramDefault('PreflightQuotaEnabled') === 'false', 'PreflightQuotaEnabled is off by default (existing stacks unchanged)');
+assert(/AllowedValues: \['true', 'false'\]/.test(block('PreflightQuotaEnabled')), 'PreflightQuotaEnabled is true or false');
+assert(/ProxyPreflight: !And \[!Condition DeployProxy, !Equals \[!Ref PreflightQuotaEnabled, 'true'\]\]/.test(T),
+    'ProxyPreflight needs the proxy and the flag');
+assert(/ProxyPreflightKms: !And \[!Condition ProxyPreflight, !Condition HasSecretsKmsKey\]/.test(T),
+    'ProxyPreflightKms needs the check and a customer-managed key');
+assert(/PREFLIGHT_QUOTA_ENABLED: !If \[ProxyPreflight, 'true', 'false'\]/.test(proxyFn), 'proxy gets the flag');
+for (const [env, param] of [
+    ['PREFLIGHT_QUOTA_URL', 'PreflightQuotaUrl'],
+    ['PREFLIGHT_QUOTA_TIMEOUT_MS', 'PreflightQuotaTimeoutMs'],
+    ['PREFLIGHT_QUOTA_CACHE_TTL_MS', 'PreflightQuotaCacheTtlMs'],
+    ['PREFLIGHT_QUOTA_BATCH', 'PreflightQuotaBatch'],
+    ['PREFLIGHT_QUOTA_FAIL_OPEN', 'PreflightQuotaFailOpen'],
+    ['PREFLIGHT_QUOTA_PREPAID_FAIL_CLOSED', 'PreflightQuotaPrepaidFailClosed'],
+    ['PREFLIGHT_QUOTA_BREAKER_THRESHOLD', 'PreflightQuotaBreakerThreshold'],
+    ['PREFLIGHT_QUOTA_BREAKER_COOLDOWN_S', 'PreflightQuotaBreakerCooldownS'],
+    ['AFORO_ENDPOINT', 'AforoEndpoint'],
+    ['METRIC_MAPPINGS', 'MetricMappings'],
+    ['DEFAULT_METRIC', 'DefaultMetric'],
+    ['METRIC_NAME_PATTERN', 'MetricNamePattern'],
+    ['MCP_METRIC', 'McpMetric'],
+    ['TOKEN_METRIC', 'TokenMetric'],
+    ['SESSION_METRIC', 'SessionMetric'],
+    ['PRODUCT_TYPE', 'ProductType'],
+]) {
+    assert(new RegExp(`${env}: !Ref ${param}\\b`).test(proxyFn), `proxy ${env} comes from ${param}`);
+}
+assert(paramDefault('PreflightQuotaUrl') === '', 'PreflightQuotaUrl empty by default (derived from AforoEndpoint)');
+assert(paramDefault('PreflightQuotaTimeoutMs') === '1000', 'timeout defaults to 1000 ms');
+assert(paramDefault('PreflightQuotaCacheTtlMs') === '1000', 'ALLOW cache defaults to 1000 ms');
+assert(/MaxValue: 60000/.test(block('PreflightQuotaCacheTtlMs')), 'ALLOW cache at most 60 s');
+assert(paramDefault('PreflightQuotaBatch') === '10', 'a check asks for 10 calls by default');
+assert(/MinValue: 1\s+MaxValue: 100$/m.test(block('PreflightQuotaBatch')), 'batch 1..100');
+assert(paramDefault('PreflightQuotaFailOpen') === 'true', 'fails open by default');
+assert(paramDefault('PreflightQuotaPrepaidFailClosed') === 'true', 'prepaid customers fail closed by default');
+assert(paramDefault('PreflightQuotaBreakerThreshold') === '5', 'breaker after 5 failures by default');
+assert(paramDefault('PreflightQuotaBreakerCooldownS') === '10', 'breaker cool-down 10 s by default');
+assert(/AFORO_API_KEY_SECRET_ARN: !If \[ProxyPreflight, !Ref AforoApiKeySecretArn, !Ref AWS::NoValue\]/.test(proxyFn),
+    'proxy gets the key\'s secret ARN only when the check is on');
+assert(!proxyEnv('AFORO_API_KEY'), 'no plaintext key on the proxy');
+assert(/- !If\s*\n\s+- ProxyPreflight\s*\n\s+- Statement:\s*\n\s+- Effect: Allow\s*\n\s+Action:\s*\n\s+- secretsmanager:GetSecretValue\s*\n\s+- secretsmanager:DescribeSecret\s*\n\s+Resource: !Ref AforoApiKeySecretArn/.test(proxyFn),
+    'proxy may read exactly that secret, only when the check is on');
+assert(/- !If\s*\n\s+- ProxyPreflightKms\s*\n\s+- Statement:\s*\n\s+- Effect: Allow\s*\n\s+Action: kms:Decrypt/.test(proxyFn),
+    'proxy may decrypt with a customer-managed key only when the check is on');
+assert(!/QUANTITY_SOURCE/.test(proxyFn), 'proxy has no QUANTITY_SOURCE (the check asks about a quantity of 1)');
+
+
+console.log('\n2.9.0: several stacks per account (InstanceName), Kong-style upstream headers, AGENT_ID');
+assert(paramDefault('InstanceName') === '', 'InstanceName empty by default (existing stacks keep their names)');
+assert(/AllowedPattern: '\^\[a-z0-9-\]\{0,20\}\$'/.test(block('InstanceName')), 'InstanceName: lower-case, digits, hyphens, at most 20');
+assert(/HasInstanceName: !Not \[!Equals \[!Ref InstanceName, ''\]\]/.test(T), 'HasInstanceName condition');
+for (const [resource, key, fixed] of [
+    ['AforoMeteringFunction', 'FunctionName', 'aforo-metering'],
+    ['AforoMeteringProxyFunction', 'FunctionName', 'aforo-metering-proxy'],
+    ['AforoKeyAuthorizerFunction', 'FunctionName', 'aforo-key-authorizer'],
+    ['AforoMeteringLogGroup', 'LogGroupName', '/aforo/lambda/aforo-metering'],
+    ['AforoMeteringProxyLogGroup', 'LogGroupName', '/aws/lambda/aforo-metering-proxy'],
+    ['AforoKeyAuthorizerLogGroup', 'LogGroupName', '/aforo/lambda/aforo-key-authorizer'],
+    ['AforoMeteringFailureQueue', 'QueueName', 'aforo-metering-failures'],
+    ['AforoMeteringFailureAlarm', 'AlarmName', 'aforo-metering-failures'],
+    ['AforoMeteringSubscriptionFilter', 'FilterName', 'aforo-metering-filter'],
+    ['AforoMeteringProxySubscriptionFilter', 'FilterName', 'aforo-metering-proxy-filter'],
+    ['AforoKeyAuthorizerApiGatewayAuthorizer', 'Name', 'aforo-key-authorizer'],
+]) {
+    const line = block(resource).split('\n').find((l) => l.trim().startsWith(`${key}:`)) || '';
+    assert(line.includes('!If [HasInstanceName, !Sub') && line.includes('${InstanceName}') && line.trim().endsWith(`, ${fixed}]`),
+        `${resource} ${key}: ${fixed} without InstanceName, suffixed with it`);
+}
+assert(/LogGroupName: !If \[HasInstanceName, !Sub '\/aws\/lambda\/aforo-metering-proxy-\$\{InstanceName\}'/.test(T),
+    'proxy log group follows its function name (the proxy logs to /aws/lambda/<function>)');
+for (const [env, param, def] of [
+    ['UPSTREAM_SESSION_ID_HEADER', 'UpstreamSessionIdHeader', 'x-aforo-session-id'],
+    ['UPSTREAM_TRACE_ID_HEADER', 'UpstreamTraceIdHeader', 'x-aforo-trace-id'],
+    ['UPSTREAM_AGENT_ID_HEADER', 'UpstreamAgentIdHeader', 'x-aforo-agent-id'],
+    ['UPSTREAM_QUANTITY_HEADER', 'UpstreamQuantityHeader', 'x-aforo-quantity'],
+]) {
+    assert(new RegExp(`${env}: !Ref ${param}\\b`).test(proxyFn), `proxy ${env} comes from ${param}`);
+    assert(paramDefault(param) === def, `${param} defaults to ${def} (the Kong plugin's header)`);
+}
+assert(/AGENT_ID: !Ref AgentId\b/.test(metering), 'metering function gets AGENT_ID');
+assert(/SESSION_METRIC: !Ref SessionMetric\b/.test(metering), 'metering function gets SESSION_METRIC');
+assert(paramDefault('SessionMetric') === '', 'SessionMetric empty by default (no session event: existing stacks do not change)');
+assert(/AGENT_ID: !Ref AgentId\b/.test(proxyFn), 'proxy gets AGENT_ID (its quota check bills like aforo-metering)');
+assert(paramDefault('AgentId') === '', 'AgentId empty by default');
+
+console.log('\n2.10.0: LLM token usage, off by default');
+assert(paramDefault('LlmUsageEnabled') === 'false', 'LlmUsageEnabled is off by default (existing stacks unchanged)');
+assert(/AllowedValues: \['true', 'false'\]/.test(block('LlmUsageEnabled')), 'LlmUsageEnabled is true or false');
+for (const p of ['LlmUsagePaths', 'LlmTokenMetrics']) assert(paramDefault(p) === '', `${p} empty by default`);
+assert(paramDefault('LlmProductType') === 'API', 'LlmProductType defaults to API (the ingestor refuses an event without a productType)');
+for (const [env, param] of [['LLM_USAGE_ENABLED', 'LlmUsageEnabled'], ['LLM_USAGE_PATHS', 'LlmUsagePaths'], ['LLM_TOKEN_METRICS', 'LlmTokenMetrics']]) {
+    assert(new RegExp(`${env}: !Ref ${param}\\b`).test(proxyFn), `proxy ${env} comes from ${param}`);
+}
+for (const [env, param] of [['LLM_TOKEN_METRICS', 'LlmTokenMetrics'], ['LLM_PRODUCT_TYPE', 'LlmProductType']]) {
+    assert(new RegExp(`${env}: !Ref ${param}\\b`).test(metering), `metering function ${env} comes from ${param}`);
+}
+assert(!/LLM_USAGE_ENABLED/.test(metering), 'the metering function needs no switch (it reads llm from proxy records)');
+assert(paramDefault('LlmTrustedResponseIdHosts') === '', 'LlmTrustedResponseIdHosts empty by default (only the providers\' own hosts are trusted)');
+assert(/LLM_TRUSTED_RESPONSE_ID_HOSTS: !Ref LlmTrustedResponseIdHosts\b/.test(proxyFn), 'proxy LLM_TRUSTED_RESPONSE_ID_HOSTS comes from LlmTrustedResponseIdHosts');
+assert(!/LLM_TRUSTED_RESPONSE_ID_HOSTS/.test(metering), 'the metering function needs no host list (the proxy decides and writes it in the record)');
+
+assert(/HasAccessLogGroup: !Not \[!Equals \[!Ref ApiGatewayLogGroupName, ''\]\]/.test(T), 'HasAccessLogGroup condition');
+assert(/Condition: HasAccessLogGroup/.test(block('AforoMeteringSubscriptionFilter')), 'access-log subscription only with a log group (proxy-only stacks need none)');
+assert(/Condition: HasAccessLogGroup/.test(block('AforoMeteringLogPermission')), 'its invoke permission too');
+assert(paramDefault('ApiGatewayLogGroupName') === '/aws/apigateway/aforo-access-logs', 'default log group unchanged');
 console.log(`\n── Results: ${passed} passed, ${failed} failed ──`);
 process.exit(failed > 0 ? 1 : 0);

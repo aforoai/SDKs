@@ -625,6 +625,91 @@ return {
                             description = "Calls one quota check asks the ingestor to hold under a hard-limit count. The answer then serves at most the heldCalls the ingestor returns, so many workers and nodes cannot let more calls through than the limit. 1 turns batches off (one call held per check).",
                         },
                     },
+                    -- LLM usage (2.9.0): one compound event per LLM provider
+                    -- response, with disjoint token counts. Rules:
+                    -- aforo-metering-sdks contract/LLM-USAGE-SPEC.md; see
+                    -- llm-usage.lua and README "LLM usage".
+                    {
+                        llm_usage_enabled = {
+                            type = "boolean",
+                            default = false,
+                            description = "Meter LLM provider responses (OpenAI Chat Completions and Responses, Anthropic Messages, Gemini generateContent, streamed or not): one compound event per response with INPUT, OUTPUT, CACHE_READ, CACHE_WRITE and REASONING tokens, sent to llm_usage_endpoint. x-aforo-*-tokens response headers win over the body. Prompt and completion text are never sent.",
+                        },
+                    },
+                    {
+                        llm_usage_endpoint = {
+                            type = "string",
+                            description = "Aforo compound batch endpoint for LLM usage events. Default: aforo_endpoint's scheme and host plus /api/v1/ingest/compound/batch.",
+                        },
+                    },
+                    {
+                        llm_trusted_response_id_hosts = {
+                            type = "array",
+                            elements = { type = "string", len_min = 1, len_max = 253 },
+                            default = {},
+                            description = "Extra upstream hosts whose LLM response ids key the correlation id, besides the providers' own (api.openai.com, *.openai.azure.com, *.cognitiveservices.azure.com, api.anthropic.com, generativelanguage.googleapis.com, aiplatform.googleapis.com, *-aiplatform.googleapis.com). Matched against the service host; a host name or * plus a suffix, any case. Other hosts are keyed by Kong's request id: some OpenAI-compatible servers reuse ids.",
+                        },
+                    },
+                    {
+                        llm_usage_request_event = {
+                            type = "boolean",
+                            default = true,
+                            description = "With llm_usage_enabled, still send the per-request usage event (metric_mappings / default_metric) for each call. false: only the LLM token event.",
+                        },
+                    },
+                    {
+                        llm_usage_identity_encoding = {
+                            type = "boolean",
+                            default = true,
+                            description = "With llm_usage_enabled, ask the upstream for an uncompressed response (Accept-Encoding: identity) so the usage in the body can be read. false: a compressed response is metered from x-aforo-*-tokens headers only.",
+                        },
+                    },
+                    {
+                        llm_usage_max_body_bytes = {
+                            type = "integer",
+                            default = 1048576,
+                            between = { 65536, 67108864 },
+                            description = "A non-streamed LLM response (or one stream event) larger than this is not kept whole: only its first and last 64 KiB, which hold the ids, the model and the usage, are read.",
+                        },
+                    },
+                    {
+                        llm_product_type = {
+                            type = "string",
+                            default = "API",
+                            len_max = 20,
+                            description = "productType sent on LLM usage events (trimmed, upper-cased). Default API, the one type with no required fields. AI_AGENT also needs agent_id (agent_id_header or agent_id) and session_id (session_id_header).",
+                        },
+                    },
+                    {
+                        llm_input_metric = {
+                            type = "string", default = "Agent Input Tokens", len_min = 1, len_max = 255,
+                            description = "Metric for INPUT tokens (ordinary input, without cache reads and writes).",
+                        },
+                    },
+                    {
+                        llm_output_metric = {
+                            type = "string", default = "Agent Output Tokens", len_min = 1, len_max = 255,
+                            description = "Metric for OUTPUT tokens (without reasoning tokens).",
+                        },
+                    },
+                    {
+                        llm_cache_read_metric = {
+                            type = "string", default = "Agent Cache Read Tokens", len_min = 1, len_max = 255,
+                            description = "Metric for CACHE_READ tokens.",
+                        },
+                    },
+                    {
+                        llm_cache_write_metric = {
+                            type = "string", default = "Agent Cache Write Tokens", len_min = 1, len_max = 255,
+                            description = "Metric for CACHE_WRITE tokens.",
+                        },
+                    },
+                    {
+                        llm_reasoning_metric = {
+                            type = "string", default = "Agent Reasoning Tokens", len_min = 1, len_max = 255,
+                            description = "Metric for REASONING tokens (OpenAI reasoning, Anthropic thinking, Gemini thoughts).",
+                        },
+                    },
                     -- Exclusions
                     {
                         exclude_paths = {

@@ -6,6 +6,23 @@ This bundle ships on the Aforo gateway-plugins line; the whole repo is versioned
 
 ## [Unreleased]
 
+## [3.3.0] — 2026-12-11
+
+LLM token usage from upstream response headers: the gateway header contract of aforo-metering-sdks `contract/LLM-USAGE-SPEC.md`, section 9. Without those headers nothing changes. Not run on a live Apigee org.
+
+### Added
+- **`aforo-metering` bills the token usage the upstream reports.** Response headers `x-aforo-input-tokens`, `x-aforo-output-tokens`, `x-aforo-cache-read-tokens`, `x-aforo-cache-write-tokens` and `x-aforo-reasoning-tokens` (disjoint counts), `x-aforo-model` (cut to 128 characters) and `x-aforo-model-provider` (cut to 64). A count that is missing, empty or not a non-negative integer reads as 0 (an unusable value is logged). Each type above 0 adds one usage event to the call's events, in the order INPUT, OUTPUT, CACHE_READ, CACHE_WRITE, REASONING, with `tokenType`, `model`, `provider`, `quantity` = the count, `metadata.unit` = `tokens` and `idempotencyKey` = `{messageid}:tokens:{TYPE}` (frozen to Apigee's request id, Rule 21). All counts 0: nothing is added. Request headers are never read.
+- The token events bill to the call's customer with the call's identity (product type, agent, session, trace; on MCP_SERVER the first `tools/call`'s tool), so AI_AGENT and MCP_SERVER token events carry the fields the ingestor requires for those types. A call that is not billed bills no tokens.
+- They travel with the call's events, in the same request or Pub/Sub message, so `async`, `sync` (per-event re-send) and `pubsub` (forwarder unchanged) handle them like the call's own events.
+- **KVM `token_metrics` and `token_metrics__{p}`** (read by `aforo-access`): a JSON object naming each type's metric; a type left out keeps the default (`Agent Input Tokens`, `Agent Output Tokens`, `Agent Cache Read Tokens`, `Agent Cache Write Tokens`, `Agent Reasoning Tokens`), the product key wins over the global one per type.
+
+### Upgrade
+- Import and deploy `aforo-metering`. Also import and deploy `aforo-access` to use `token_metrics` / `token_metrics__{p}`; with the default names it is not needed. The token metrics must exist in the tenant's Aforo catalog; the ingestor refuses an unknown metric for that event only.
+
+### Notes
+- The spec's compound event (one event with a `measurements` list, sent to `/api/v1/ingest/compound/batch`) is sent here in decomposed form, one usage event per measurement, because the compound request cannot carry `agentId`, `sessionId` or `toolName` (required for AI_AGENT and MCP_SERVER) and because the existing deliveries then cover tokens unchanged. There is no provider response id in the header contract, so the events cannot dedupe against an SDK wrapper metering the same response; meter a response in one place.
+- Tests: flow tests +17 (all five types and their order, zero / missing / non-integer / oversized counts, model and provider limits, request headers ignored, `token_metrics` precedence and bad values, unbilled calls, upstream 5xx from a DefaultFaultRule, AGENTIC_API, AI_AGENT, MCP_SERVER batch, `pubsub` and `sync` re-send).
+
 ## [3.2.0] — 2026-12-04
 
 The token audience is required (G326). **Breaking with `jwt_validation_enabled = true`**; without it nothing changes. Not run on a live Apigee org.

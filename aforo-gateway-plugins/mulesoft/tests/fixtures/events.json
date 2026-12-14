@@ -2816,6 +2816,351 @@
         "events.0.productType": "API",
         "events.0.executionStatus": "SUCCESS"
       }
+    },
+    {
+      "name": "Tokens: one event per type above 0, in the order INPUT, OUTPUT, CACHE_READ, CACHE_WRITE, REASONING, after the call event",
+      "attributes": {
+        "headers": {
+          "x-aforo-input-tokens": "176",
+          "x-aforo-output-tokens": "172",
+          "x-aforo-cache-read-tokens": "1024",
+          "x-aforo-cache-write-tokens": "64",
+          "x-aforo-reasoning-tokens": "128",
+          "x-aforo-model": "o4-mini-2025-04-16",
+          "x-aforo-model-provider": "openai"
+        }
+      },
+      "expect": {
+        "events.#length": 6,
+        "events.1.productType": "API",
+        "events.1.customerId": "cust-1",
+        "events.1.tokenType": "INPUT",
+        "events.1.quantity": 176,
+        "events.1.metricName": "Agent Input Tokens",
+        "events.1.idempotencyKey": "0b5c7a52-1f7e-4d2a-9a3e-9a8f2c1d0e11:tokens:INPUT",
+        "events.1.model": "o4-mini-2025-04-16",
+        "events.1.provider": "openai",
+        "events.1.executionStatus": "SUCCESS",
+        "events.1.statusCode": 200,
+        "events.1.endpointPath": "/v1/orders",
+        "events.1.occurredAt": "2026-10-22T07:26:13.125Z",
+        "events.1.metadata.unit": "tokens",
+        "events.1.metadata.productId": "prod-7",
+        "events.1.metadata.keyId": "key-1",
+        "events.2.tokenType": "OUTPUT",
+        "events.2.quantity": 172,
+        "events.2.metricName": "Agent Output Tokens",
+        "events.3.tokenType": "CACHE_READ",
+        "events.3.quantity": 1024,
+        "events.3.metricName": "Agent Cache Read Tokens",
+        "events.4.tokenType": "CACHE_WRITE",
+        "events.4.quantity": 64,
+        "events.4.metricName": "Agent Cache Write Tokens",
+        "events.5.tokenType": "REASONING",
+        "events.5.quantity": 128,
+        "events.5.metricName": "Agent Reasoning Tokens",
+        "events.5.idempotencyKey": "0b5c7a52-1f7e-4d2a-9a3e-9a8f2c1d0e11:tokens:REASONING",
+        "events.0.idempotencyKey": "0b5c7a52-1f7e-4d2a-9a3e-9a8f2c1d0e11",
+        "events.0.metricName": "api_calls",
+        "payload.#json.events.#length": 6,
+        "dropped": []
+      },
+      "absent": [
+        "events.0.tokenType",
+        "events.0.metadata.unit",
+        "events.0.model"
+      ]
+    },
+    {
+      "name": "Tokens: a type at 0 or missing adds nothing; model and provider are optional",
+      "attributes": {
+        "headers": {
+          "x-aforo-input-tokens": "0",
+          "x-aforo-output-tokens": "9"
+        }
+      },
+      "expect": {
+        "events.#length": 2,
+        "events.1.tokenType": "OUTPUT",
+        "events.1.quantity": 9
+      },
+      "absent": [
+        "events.1.model",
+        "events.1.provider"
+      ]
+    },
+    {
+      "name": "Tokens: all counts 0: only the call event",
+      "attributes": {
+        "headers": {
+          "x-aforo-input-tokens": "0",
+          "x-aforo-output-tokens": "0",
+          "x-aforo-model": "gpt-4o"
+        }
+      },
+      "expect": {
+        "events.#length": 1,
+        "dropped": []
+      }
+    },
+    {
+      "name": "Tokens: a value that is not a non-negative integer reads as 0 and is reported",
+      "attributes": {
+        "headers": {
+          "x-aforo-input-tokens": "12.5",
+          "x-aforo-output-tokens": "7",
+          "x-aforo-cache-read-tokens": "-3",
+          "x-aforo-cache-write-tokens": "1e3",
+          "x-aforo-reasoning-tokens": "+4"
+        }
+      },
+      "expect": {
+        "events.#length": 2,
+        "events.1.tokenType": "OUTPUT",
+        "events.1.quantity": 7,
+        "dropped": [
+          "unusable x-aforo-input-tokens response header (not a non-negative integer)",
+          "unusable x-aforo-cache-read-tokens response header (not a non-negative integer)",
+          "unusable x-aforo-cache-write-tokens response header (not a non-negative integer)",
+          "unusable x-aforo-reasoning-tokens response header (not a non-negative integer)"
+        ],
+        "skipReason": null
+      }
+    },
+    {
+      "name": "Tokens: surrounding spaces are trimmed; leading zeros are fine",
+      "attributes": {
+        "headers": {
+          "x-aforo-input-tokens": " 42 ",
+          "x-aforo-output-tokens": "007"
+        }
+      },
+      "expect": {
+        "events.1.quantity": 42,
+        "events.2.quantity": 7
+      }
+    },
+    {
+      "name": "Tokens: a count the ingestor would refuse drops that token event only",
+      "attributes": {
+        "headers": {
+          "x-aforo-input-tokens": "100000000000000",
+          "x-aforo-output-tokens": "5"
+        }
+      },
+      "expect": {
+        "events.#length": 2,
+        "events.1.tokenType": "OUTPUT",
+        "dropped": [
+          "quantity not > 0 or too large"
+        ]
+      }
+    },
+    {
+      "name": "Tokens: model cut to 128 and provider to 64 characters",
+      "attributes": {
+        "headers": {
+          "x-aforo-input-tokens": "1",
+          "x-aforo-model": "mmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmm",
+          "x-aforo-model-provider": "qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq"
+        }
+      },
+      "expect": {
+        "events.1.model": "mmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmm",
+        "events.1.provider": "qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq"
+      }
+    },
+    {
+      "name": "Tokens: header names are case-insensitive",
+      "attributes": {
+        "headers": {
+          "X-Aforo-Input-Tokens": "3",
+          "X-Aforo-Model-Provider": "anthropic"
+        }
+      },
+      "expect": {
+        "events.1.tokenType": "INPUT",
+        "events.1.quantity": 3,
+        "events.1.provider": "anthropic"
+      }
+    },
+    {
+      "name": "Tokens: token-metrics names the metrics; a type without a name keeps its default",
+      "vars": {
+        "aforoCfg": {
+          "tokenMetrics": {
+            "INPUT": "llm.input",
+            "OUTPUT": "Agent Output Tokens",
+            "CACHE_READ": "llm.cache",
+            "CACHE_WRITE": "Agent Cache Write Tokens",
+            "REASONING": "Agent Reasoning Tokens"
+          }
+        }
+      },
+      "attributes": {
+        "headers": {
+          "x-aforo-input-tokens": "1",
+          "x-aforo-cache-read-tokens": "2"
+        }
+      },
+      "expect": {
+        "events.1.metricName": "llm.input",
+        "events.2.metricName": "llm.cache"
+      }
+    },
+    {
+      "name": "Tokens: an upstream 5xx carries its tokens as ERROR",
+      "attributes": {
+        "statusCode": 500,
+        "headers": {
+          "x-aforo-input-tokens": "30"
+        }
+      },
+      "expect": {
+        "events.#length": 2,
+        "events.1.executionStatus": "ERROR",
+        "events.1.statusCode": 500
+      }
+    },
+    {
+      "name": "Tokens: an unbilled call (excluded status) bills no tokens and reports no token header",
+      "attributes": {
+        "statusCode": 401,
+        "headers": {
+          "x-aforo-input-tokens": "30",
+          "x-aforo-output-tokens": "bad"
+        }
+      },
+      "expect": {
+        "events": [],
+        "dropped": [],
+        "skipReason": "excluded status code"
+      }
+    },
+    {
+      "name": "Tokens: AGENTIC_API token events share the call's trace",
+      "vars": {
+        "aforoReq": {
+          "plan": {
+            "productType": "AGENTIC_API"
+          }
+        }
+      },
+      "attributes": {
+        "headers": {
+          "x-aforo-trace-id": "goal-7",
+          "x-aforo-output-tokens": "11"
+        }
+      },
+      "expect": {
+        "events.#length": 2,
+        "events.1.productType": "AGENTIC_API",
+        "events.1.traceId": "goal-7",
+        "events.1.idempotencyKey": "0b5c7a52-1f7e-4d2a-9a3e-9a8f2c1d0e11:tokens:OUTPUT"
+      }
+    },
+    {
+      "name": "Tokens: AI_AGENT token events bill to the call's agent and session",
+      "vars": {
+        "aforoReq": {
+          "plan": {
+            "productType": "AI_AGENT"
+          }
+        }
+      },
+      "attributes": {
+        "headers": {
+          "X-Aforo-Agent-Id": "agent-up",
+          "x-aforo-session-id": "sess-9",
+          "x-aforo-input-tokens": "40",
+          "x-aforo-output-tokens": "8"
+        }
+      },
+      "expect": {
+        "events.#length": 3,
+        "events.1.productType": "AI_AGENT",
+        "events.1.agentId": "agent-up",
+        "events.1.sessionId": "sess-9",
+        "events.1.traceId": "sess-9",
+        "events.2.agentId": "agent-up",
+        "events.2.sessionId": "sess-9",
+        "events.2.tokenType": "OUTPUT"
+      }
+    },
+    {
+      "name": "Tokens: MCP token events take the first tools/call (tool, agent, session), never its run time",
+      "vars": {
+        "aforoReq": {
+          "plan": {
+            "productType": "MCP_SERVER",
+            "tools": true,
+            "plain": false,
+            "calls": [
+              {
+                "toolName": "get_weather",
+                "id": 1
+              },
+              {
+                "toolName": "search",
+                "id": "b"
+              }
+            ],
+            "otherMessages": 0,
+            "metric": "api_calls",
+            "toolMetric": "mcp_server.tool_invocations",
+            "quotaMetric": "mcp_server.tool_invocations"
+          },
+          "method": "POST",
+          "path": "/mcp"
+        }
+      },
+      "attributes": {
+        "headers": {
+          "Mcp-Session-Id": "mcp-s",
+          "x-aforo-input-tokens": "12"
+        }
+      },
+      "expect": {
+        "events.#length": 3,
+        "events.2.productType": "MCP_SERVER",
+        "events.2.tokenType": "INPUT",
+        "events.2.toolName": "get_weather",
+        "events.2.agentId": "cust-1",
+        "events.2.sessionId": "mcp-s",
+        "events.2.idempotencyKey": "0b5c7a52-1f7e-4d2a-9a3e-9a8f2c1d0e11:tokens:INPUT",
+        "events.2.executionStatus": "SUCCESS"
+      },
+      "absent": [
+        "events.2.executionDurationMs"
+      ]
+    },
+    {
+      "name": "Tokens: an MCP request without tools/call bills no tokens",
+      "vars": {
+        "aforoReq": {
+          "plan": {
+            "productType": "MCP_SERVER",
+            "tools": false,
+            "plain": false,
+            "calls": [],
+            "otherMessages": 1,
+            "metric": "api_calls",
+            "toolMetric": "mcp_server.tool_invocations",
+            "quotaMetric": "mcp_server.tool_invocations"
+          },
+          "method": "POST",
+          "path": "/mcp"
+        }
+      },
+      "attributes": {
+        "headers": {
+          "x-aforo-input-tokens": "12"
+        }
+      },
+      "expect": {
+        "events": [],
+        "skipReason": "nothing billable (no tools/call)"
+      }
     }
   ]
 }

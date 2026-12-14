@@ -161,6 +161,20 @@ See the README for why Apigee forces this choice.
 
 With `jwt_validation_enabled`, a revoked Aforo JWT gets 401 within `jti_cache_seconds` (default 30 s) of its revocation. Set `aforo_org_service_url` (https, for example `https://org.aforo.ai`) in the KVM; without it the check never gets an answer. By default a check that gets no answer lets the call through; set `jti_check_fallback` to `DENY` to answer 503 instead. `jti_check_enabled = false` switches the check off. The README, "Token revocation", has the details. Revoking the end customer's key (the app credential) takes effect on the next call.
 
+## LLM token usage
+
+If your API answers with the token usage of an LLM call, it can report it in response headers and Aforo bills each token type: `x-aforo-input-tokens`, `x-aforo-output-tokens`, `x-aforo-cache-read-tokens`, `x-aforo-cache-write-tokens`, `x-aforo-reasoning-tokens` (whole numbers, counted once each: cached input is not also input, reasoning is not also output), plus `x-aforo-model` and `x-aforo-model-provider`. The tokens bill to the call's customer as the AI Agent units `Agent Input Tokens`, `Agent Output Tokens`, `Agent Cache Read Tokens`, `Agent Cache Write Tokens` and `Agent Reasoning Tokens`; create them in your Aforo catalog, or name your own with the KVM key `token_metrics` (all products) or `token_metrics__{p}` (one product), for example:
+
+```bash
+kv token_metrics__payments-product '{"INPUT":"Payments Input Tokens","OUTPUT":"Payments Output Tokens"}'
+```
+
+Nothing else to configure: with no such headers, nothing changes. The README, "LLM token usage", has the rules.
+
+## Upgrading from 3.2.0
+
+Import and deploy `aforo-metering` to bill the token headers above with the default metric names. To use `token_metrics` or `token_metrics__{p}`, also import and deploy `aforo-access` (it reads the KVM). No other KVM change; the flow hooks stay as they are.
+
 ## Upgrading from 3.1.2
 
 3.1.2 cannot be imported or deployed on a real org, so there is nothing to carry over from a running 3.1.2. Import and deploy both bundles from this version, and deploy `aforo-metering` with a service account (Step 1).

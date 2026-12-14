@@ -4,6 +4,20 @@ Format follows [Keep a Changelog](https://keepachangelog.com); versioning follow
 
 ## [Unreleased]
 
+## [3.5.0] — 2026-12-11
+
+LLM token usage from response headers: the gateway header contract of aforo-metering-sdks `contract/LLM-USAGE-SPEC.md`, section 9. One new optional property, `token-metrics`. Without the headers nothing changes. Not yet verified on a live Anypoint org.
+
+### Added
+- **The policy bills the token usage your API reports.** Response headers `x-aforo-input-tokens`, `x-aforo-output-tokens`, `x-aforo-cache-read-tokens`, `x-aforo-cache-write-tokens` and `x-aforo-reasoning-tokens` (disjoint counts), `x-aforo-model` (cut to 128 characters) and `x-aforo-model-provider` (cut to 64). A count that is missing, empty or not a non-negative integer reads as 0; an unusable value is logged with `events skipped`. Each type above 0 adds one usage event to the call's events, in the order INPUT, OUTPUT, CACHE_READ, CACHE_WRITE, REASONING, with `tokenType`, `model`, `provider`, `quantity` = the count, `metadata.unit` = `tokens` and `idempotencyKey` = `{request id}:tokens:{TYPE}` (frozen to the policy's own request id, Rule 21). All counts 0: nothing is added. Request headers are never read.
+- The token events bill to the call's customer with the call's identity (product type, agent, session, trace; on MCP_SERVER the first `tools/call`'s tool and outcome), so AI_AGENT and MCP_SERVER token events carry the fields the ingestor requires for those types. A call that bills nothing bills no tokens.
+- They are part of the call's pending entry, so batching, retries, put-backs and the pending limits cover them as they cover the call's own events.
+- **`token-metrics`**: a JSON object naming each type's metric; a type left out, or given an unusable name, keeps its default (`Agent Input Tokens`, `Agent Output Tokens`, `Agent Cache Read Tokens`, `Agent Cache Write Tokens`, `Agent Reasoning Tokens`). A value that is not a JSON object is ignored with a configuration warning.
+
+### Notes
+- The spec's compound event (one event with a `measurements` list, sent to `/api/v1/ingest/compound/batch`) is sent here in decomposed form, one usage event per measurement, because the compound request cannot carry `agentId`, `sessionId` or `toolName` (required for AI_AGENT and MCP_SERVER) and because the pending store and its retries then cover tokens unchanged. There is no provider response id in the header contract, so the events cannot dedupe against an SDK wrapper metering the same response; meter a response in one place.
+- Tests: `policy.test.cjs` structure checks (the new property, the new idempotency key path), DataWeave cases for the `config` and `events` scripts; counts are in the pull request. Nothing was run on a Mule runtime.
+
 ## [3.4.0] — 2026-12-10
 
 A failed MCP tool call was billed as a success. Configuration properties unchanged (no new property; the policy asset id stays `aforo-metering`). Same behaviour as Kong 2.8.5 (plugins #37) and Azure APIM 2.7.0 (plugins #47). Not yet verified on a live Anypoint org.

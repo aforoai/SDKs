@@ -35,7 +35,8 @@
     Identity, authenticated sources only. The customer is the one
     aforo-metering bills, by the same rule: aforo-customer-id when that
     variable exists (set by you, or by aforo-context from the verified JWT's
-    customer_id claim or the subscription map); else the APIM subscription
+    customer_id claim or the subscription map); else the APIM user when its
+    id is "aforo-" + the customer id (2.6.0); else the APIM subscription
     id; trimmed; over 64 characters = no customer (check skipped, and the
     call is not metered either). Without aforo-context the JWT is not read
     here, as aforo-metering does not read it: include aforo-context to bill
@@ -76,7 +77,10 @@
         <when condition="@(context.Variables.GetValueOrDefault<string>("aforo-margin-guard-enabled", "false") == "true" && context.Request.Method != "OPTIONS" && context.Variables.GetValueOrDefault<string>("aforo-margin-guard-url", "").Trim().Length > 0)">
             <set-variable name="mgCustomerId" value="@{
                 var c = "";
+                var u = context.User != null ? context.User.Id : "";
+                if (u == null) { u = ""; }
                 if (context.Variables.ContainsKey("aforo-customer-id")) { c = Convert.ToString(context.Variables["aforo-customer-id"]); }
+                else if (u.StartsWith("aforo-", StringComparison.Ordinal) && u.Length > 6 && u.Length <= 70) { c = u.Substring(6); }
                 else if (context.Subscription != null) { c = context.Subscription.Id; }
                 if (c == null) { c = ""; }
                 c = c.Trim();
@@ -178,7 +182,7 @@
                     </choose>
                     <choose>
                         <when condition="@(Convert.ToString(context.Variables["mgAnswer"]).StartsWith("REFUSED:", StringComparison.Ordinal))">
-                            <trace source="aforo-margin-guard" severity="warning">
+                            <trace source="aforo-margin-guard" severity="error">
                                 <message>@("Margin guard check refused by pricing (HTTP " + Convert.ToString(context.Variables["mgAnswer"]).Substring(8) + "); request allowed, breaker unchanged")</message>
                             </trace>
                         </when>

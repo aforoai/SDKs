@@ -9,7 +9,7 @@ Two authorizers ship here. Both set `$context.authorizer.customerId`, which the 
 | Rejects | Unknown, revoked or expired keys; keys of another tenant; keys with no ACTIVE subscription | Bad signature, expired, revoked `jti`, another workspace's token; optionally a wrong `aud` and a missing scope for the called route |
 | Scopes per route | `AFORO_ROUTE_SCOPES` (2.7.0): a key's scopes from the introspection answer, a JWT's from its `scopes` claim | `AFORO_ROUTE_SCOPES` (2.6.0) |
 | An Allow covers | The called method ARN (2.7.0); `AFORO_POLICY_RESOURCE=stage` for the whole stage | The called method ARN (2.7.0); `AFORO_POLICY_RESOURCE=stage` for the whole stage |
-| Context | `customerId`, `keyId`, `subscriptionId`, `productType`, `authType`, `scopes` (2.7.0); JWTs add `subscriptionIds`, `agentId` | `customerId`, `tenantId`, `keyId`, `scopes`, … |
+| Context | `customerId`, `keyId`, `subscriptionId` (only when the key or token has exactly one active subscription, 2.9.0 for keys), `subscriptionIds`, `productType`, `authType`, `scopes` (2.7.0); JWTs add `agentId` | `customerId`, `tenantId`, `keyId`, `scopes`, … |
 
 ## Safe defaults (2.7.0, G341)
 
@@ -39,6 +39,17 @@ A `REQUEST` (recommended, cached per token, method and path) or `TOKEN` authoriz
 | `INTROSPECT_TIMEOUT_MS` | `3000` | |
 | `AFORO_ROUTE_SCOPES` | — | 2.7.0. Same JSON map and matching as `authorizer.js` ([Scopes per route](#scopes-per-route-aforo_route_scopes)). A customer key's scopes are the `scopes` the introspection answer lists; a JWT's are its `scopes` claim. A missing scope → 403 (`error: INSUFFICIENT_SCOPE`), an unreadable method ARN → 403 (`ROUTE_UNKNOWN`), a map that is not valid → every call 500 until it is fixed. |
 | `AFORO_POLICY_RESOURCE` | `method` | 2.7.0. See [Safe defaults](#safe-defaults-270-g341). |
+| `AFORO_PRODUCT_ID` | — | 2.9.0. The Aforo product this API sells. See [One product per API](#one-product-per-api-aforo_product_id-290). Unset: no product check. |
+
+### One product per API (`AFORO_PRODUCT_ID`, 2.9.0)
+
+Aforo's answer about a key lists the products the key was bought for (`productIds`). With `AFORO_PRODUCT_ID` set (SAM: `AforoProductId`), a key or client secret whose `productIds` do not contain it gets **403** (`error: PRODUCT_NOT_SUBSCRIBED`); so does an answer with `productIds: []` or no `productIds` at all. Unset, any live key of your customers opens every API this authorizer guards: a customer who bought one product can call the others. Set it on every API, one authorizer stack per product, as the MuleSoft policy's `aforo-product-id`.
+
+A JWT is checked against its `product_ids` claim when it has one. Aforo's tokens do not carry that claim yet, so a JWT without it is accepted, with one warning per container; for a checked agent, have it send its client secret instead (below).
+
+### Agent client secrets (2.9.0)
+
+An AI Agent or MCP Server customer may send its agent credential's **client secret** (48 lowercase hex) as `Authorization: Bearer <secret>`, as the MuleSoft policy accepts. It is introspected and cached exactly like a customer key; Aforo's answer names the credential's agent, which goes into the context as `agentId` (the agent billed), and its `productIds` are checked as above. The secret is never logged.
 
 ```bash
 aws secretsmanager create-secret --name aforo/tenant-key --secret-string "<your sk_live tenant key>"
@@ -96,6 +107,7 @@ The same `key-authorizer.js` accepts that token (`Authorization: Bearer eyJ…`)
 
 - `alg` must be `RS256` (`none`, `HS*` and everything else → 401), with a `kid` found in the JWKS at `AFORO_JWKS_URL`. The JWKS is cached for `JWKS_CACHE_TTL_MS` (1 h) and refetched once for an unknown `kid` (at most once a minute), so key rotation is picked up.
 - `exp` must not have passed, `nbf` must have been reached and `iat` must not be in the future (each with `JWT_CLOCK_SKEW_SECONDS`, default 30 s).
+- `aud` must name one of `AFORO_JWT_AUDIENCE` (2.8.0). **Required for this path: when it is unset, every JWT gets 401** unless `AFORO_JWT_AUDIENCE_CHECK_DISABLED=true`. See [Audience](#audience-aforo_jwt_audience).
 - `iss` must equal `AFORO_JWT_ISSUER` (`https://auth.aforo.ai`) and `tenant_id` must equal `AFORO_TENANT_ID`. **`AFORO_TENANT_ID` is required for this path: when it is unset, every JWT gets 401.** The tenant key is not needed for JWTs.
 - The JWKS cannot be fetched → 500 (fails closed), not cached.
 - Tokens are never logged. A verified token's answer is cached by its SHA-256 until `min(exp, CACHE_TTL_MS)`.
@@ -106,18 +118,22 @@ The same `key-authorizer.js` accepts that token (`Authorization: Bearer eyJ…`)
 | `key_id` | `keyId` | |
 | `subscription_ids` | `subscriptionId` | Only when the token lists exactly one subscription; otherwise `""`. |
 | `subscription_ids` | `subscriptionIds` | Comma-joined, whole ids only, up to 1000 characters. |
-| `agent_id` | `agentId` | `""` when the token has none. The only trusted source of an `AI_AGENT` agent id. |
+| `agent_id` | `agentId` | `""` when the token has none. With a client secret, the introspection answer's `agentId`. Nothing the client sends otherwise is used. |
+| `product_ids` | — | Checked against `AFORO_PRODUCT_ID` when present (2.9.0). |
 | — | `authType` | `jwt` (customer keys: `key`). |
 
 Revocation of an individual `jti` is not checked here (Aforo's tokens live 15 minutes); revoke the client to stop new tokens being minted.
 
-**Scopes (2.7.0), not `aud`.** With `AFORO_ROUTE_SCOPES` set, a JWT must hold the route's scopes in its `scopes` claim (a space-separated string or an array), exactly as in `authorizer.js`. Without it no scope is checked, and the Allow still covers only the called method. The `aud` claim is not read here; use `authorizer.js` with `AFORO_JWT_AUDIENCE` if you need it.
+**Scopes (2.7.0).** With `AFORO_ROUTE_SCOPES` set, a JWT must hold the route's scopes in its `scopes` claim (a space-separated string or an array), exactly as in `authorizer.js`. Without it no scope is checked, and the Allow still covers only the called method.
 
 | Variable | Default | |
 |---|---|---|
 | `AFORO_TENANT_ID` | — | **Required for JWTs.** Your Aforo tenant id. |
 | `AFORO_JWKS_URL` | `https://org.aforo.ai/.well-known/jwks.json` | |
 | `AFORO_JWT_ISSUER` | `https://auth.aforo.ai` | |
+| `AFORO_JWT_AUDIENCE` | — | **Required for JWTs (2.8.0).** Comma-separated; Aforo's issuer writes `https://api.aforo.ai`. |
+| `AFORO_JWT_AUDIENCE_CHECK_DISABLED` | — | `true` skips the `aud` check while `AFORO_JWT_AUDIENCE` is unset. |
+| `AFORO_JWT_AUDIENCE_ALLOW_MISSING` | — | `true` accepts a JWT with no `aud` claim. |
 | `JWKS_CACHE_TTL_MS` | `3600000` | |
 | `JWKS_TIMEOUT_MS` | `3000` | |
 | `JWT_CLOCK_SKEW_SECONDS` | `30` | |
@@ -139,7 +155,7 @@ This keeps the deployment package tiny and eliminates supply-chain risk.
 1. Decode and parse JWT header + claims
 2. Fetch JWKS from `AFORO_JWKS_URI` (cached for `TOKEN_CACHE_TTL_MS` across warm invocations)
 3. Verify RS256 signature using the matching `kid` key
-4. Enforce `exp` (expiry with 30s clock-skew tolerance), `iss` (issuer, default `https://auth.aforo.ai`), `aud` when `AFORO_JWT_AUDIENCE` is set, and `tenant_id` == `AFORO_TENANT_ID`
+4. Enforce `exp` (expiry with 30s clock-skew tolerance), `iss` (issuer, default `https://auth.aforo.ai`), `aud` against `AFORO_JWT_AUDIENCE` (required since 2.8.0), and `tenant_id` == `AFORO_TENANT_ID`
 5. Check jti blocklist in Redis: `jti:blocked:{jti}` — key exists = token revoked
 6. Check client-level revocation in Redis: `jti:client:{keyId}` — key exists = all tokens for this key revoked
 7. When `AFORO_ROUTE_SCOPES` is set: the token must hold every scope the called method and path need
@@ -246,26 +262,32 @@ None of this has run on a live API Gateway stage; the suite drives the handler w
 
 ## Audience (`AFORO_JWT_AUDIENCE`)
 
-Set this so a token minted for another Aforo-protected API is not accepted here. `AFORO_JWT_AUDIENCE` is a comma-separated list; the token's `aud` claim (a string or an array of strings) must name one of them, compared exactly. Anything else is denied with `error: INVALID_AUDIENCE`.
+Required since 2.8.0, in both authorizers. It stops a token minted for another Aforo-protected service of the same tenant being accepted here; the tenant check alone does not. `AFORO_JWT_AUDIENCE` is a comma-separated list; the token's `aud` claim (a string or an array of strings) must name one of them, compared exactly.
 
-| `AFORO_JWT_AUDIENCE` | `AFORO_JWT_AUDIENCE_ALLOW_MISSING` | Token `aud` | Result |
-|---|---|---|---|
-| unset | any | any | Not checked. One warning per container: `AFORO_JWT_AUDIENCE is not set — the aud claim is not checked`. |
-| set | unset or not `true` | names an accepted audience | Allow |
-| set | unset or not `true` | absent | Deny |
-| set | `true` | absent | Allow |
-| set | any | present, names none of them (also `[]`, `""`, a number) | Deny — `ALLOW_MISSING` never lets a wrong `aud` through |
+Aforo's issuer writes `https://api.aforo.ai` into every access token (organization-service `AFORO_OAUTH_TOKEN_AUDIENCE` changes it). To see the value, decode a token from `POST https://org.aforo.ai/oauth/token` and read `aud`.
 
-These are the Kong plugin's `jwt_audience` and `jwt_audience_allow_missing` under AWS names, with the same meaning.
+| `AFORO_JWT_AUDIENCE` | Other variable | Token `aud` | `authorizer.js` | `key-authorizer.js` (JWTs only) |
+|---|---|---|---|---|
+| unset or blank | — | any | Deny, `error: AUDIENCE_NOT_CONFIGURED`. Logged once per container. | 401. Logged: `AFORO_JWT_AUDIENCE is not set; refusing every JWT`. |
+| unset or blank | `AFORO_JWT_AUDIENCE_CHECK_DISABLED=true` | any | Not checked. One warning per container. | Not checked. One warning per container. |
+| set | — | names an accepted audience | Allow | Allow |
+| set | — | absent or `null` | Deny, `INVALID_AUDIENCE` | 401 |
+| set | `AFORO_JWT_AUDIENCE_ALLOW_MISSING=true` | absent or `null` | Allow | Allow |
+| set | any | present, names none of them (also `[]`, `""`, a number) | Deny, `INVALID_AUDIENCE` | 401 |
 
-**Turn it on only after organization-service mints `aud`.** Until that release is deployed, Aforo tokens carry no `aud`, and setting `AFORO_JWT_AUDIENCE` alone denies every one of them. Roll out in this order, the same as for Kong:
+Only the exact value `true` switches either variable on. `AFORO_JWT_AUDIENCE_CHECK_DISABLED` is ignored while `AFORO_JWT_AUDIENCE` is set, and `ALLOW_MISSING` never lets a wrong `aud` through. Customer keys (`sk_live_` / `sk_test_`) on `key-authorizer.js` are not affected by any of the three. They are the Kong plugin's `jwt_audience`, `jwt_audience_check_disabled` and `jwt_audience_allow_missing` under AWS names.
 
-1. Confirm organization-service puts `aud` in new tokens: decode one from `POST /oauth/token` and read the claim.
-2. Set `AFORO_JWT_AUDIENCE=<that value>` **and** `AFORO_JWT_AUDIENCE_ALLOW_MISSING=true`. Old tokens (no `aud`) and new ones both pass; a token for another audience is already denied.
-3. Wait until every token minted before step 1 has expired (Aforo access tokens live 15 minutes; allow the longest lifetime you issue).
-4. Remove `AFORO_JWT_AUDIENCE_ALLOW_MISSING`. From here a token without `aud` is denied.
+> ⚠ `key-authorizer.js` reads its configuration when the container starts. After changing a variable, the next cold start picks it up; `aws lambda update-function-configuration` forces one.
 
-A cached Allow outlives the change by at most the authorizer result TTL.
+**Upgrading to 2.8.0.** Set the variable before you deploy the new code. 2.6.0 and later of `authorizer.js` already check it; `key-authorizer.js` before 2.8.0 ignores it, so setting it early is harmless there.
+
+1. `aws lambda update-function-configuration --function-name <authorizer> --environment` with `AFORO_JWT_AUDIENCE=https://api.aforo.ai` added to the variables it already has (`--environment` replaces the whole set).
+2. Call a route with a fresh token and confirm it is allowed.
+3. Deploy 2.8.0.
+
+`template.yaml` does step 1 for the authorizer it creates: the new parameter `AforoJwtAudience` defaults to `https://api.aforo.ai`, so a stack update needs no new parameter unless your issuer writes another audience.
+
+A cached Allow outlives a change by at most the authorizer result TTL.
 
 ## Environment Variables
 
@@ -275,8 +297,9 @@ A cached Allow outlives the change by at most the authorizer result TTL.
 | `AFORO_TENANT_ID` | **Yes** | — | Your Aforo workspace (tenant) id. A token whose `tenant_id` differs is denied (`TENANT_MISMATCH`). Unset → every request denied (`TENANT_NOT_CONFIGURED`). |
 | `AFORO_JWT_ISSUER` | No | `https://auth.aforo.ai` | Required `iss` claim. |
 | `AFORO_JWT_ISSUER_CHECK_DISABLED` | No | — | `true` skips the issuer check (logged). Any other value keeps it. |
-| `AFORO_JWT_AUDIENCE` | No | — | Comma-separated accepted audiences. Set: the token's `aud` must name one, else `INVALID_AUDIENCE`. Unset: `aud` is not checked (logged once per container). See [Audience](#audience-aforo_jwt_audience) before setting it. |
-| `AFORO_JWT_AUDIENCE_ALLOW_MISSING` | No | — | `true` accepts a token with no `aud` while `AFORO_JWT_AUDIENCE` is set. For the rollout only; a wrong `aud` is still denied. |
+| `AFORO_JWT_AUDIENCE` | **Yes** | — | Comma-separated accepted audiences; the token's `aud` must name one, else `INVALID_AUDIENCE`. Aforo's issuer writes `https://api.aforo.ai`. Unset → every request denied (`AUDIENCE_NOT_CONFIGURED`) unless `AFORO_JWT_AUDIENCE_CHECK_DISABLED=true`. See [Audience](#audience-aforo_jwt_audience). |
+| `AFORO_JWT_AUDIENCE_CHECK_DISABLED` | No | — | `true` skips the `aud` check while `AFORO_JWT_AUDIENCE` is unset (logged). Any other value keeps it. |
+| `AFORO_JWT_AUDIENCE_ALLOW_MISSING` | No | — | `true` accepts a token with no `aud` while `AFORO_JWT_AUDIENCE` is set. A wrong `aud` is still denied. |
 | `AFORO_ROUTE_SCOPES` | No | — | JSON map `"METHOD /path"` → scope(s) the token must hold. Unset: no scope is needed on any route. Not valid: every request is denied. Changes the Allow to the called method ARN, which needs different cache settings. See [Scopes per route](#scopes-per-route-aforo_route_scopes). |
 | `REDIS_HOST` | No | — | ElastiCache host for the jti/client blocklist. If unset, revocation is not checked (logged once per container). |
 | `REDIS_PORT` | No | `6379` | ElastiCache port |
@@ -313,6 +336,7 @@ aws lambda create-function \
     AFORO_JWKS_URI=https://auth.smartai.com/.well-known/jwks.json,
     AFORO_TENANT_ID=YOUR_AFORO_WORKSPACE_ID,
     AFORO_JWT_ISSUER=https://auth.aforo.ai,
+    AFORO_JWT_AUDIENCE=https://api.aforo.ai,
     REDIS_HOST=master.aforo-cache.xxxx.use1.cache.amazonaws.com,
     REDIS_PORT=6379,
     REDIS_AUTH_SECRET_ARN=arn:aws:secretsmanager:us-east-1:ACCOUNT:secret:aforo/redis-auth-AbCdEf
@@ -374,7 +398,7 @@ The authorizer injects these variables into `$context.authorizer.*`:
 | `tenantId` | `AFORO_TENANT_ID` (the token's `tenant_id` must equal it) | `tenant_xyz` |
 | `keyId` | `key_id` | `key_live_abc` |
 | `scopes` | `scopes` | `read:usage write:events` |
-| `error` | Set on a Deny only | `INSUFFICIENT_SCOPE`, `INVALID_AUDIENCE`, `ROUTE_SCOPES_INVALID`, `TENANT_MISMATCH`, … |
+| `error` | Set on a Deny only | `AUDIENCE_NOT_CONFIGURED`, `INSUFFICIENT_SCOPE`, `INVALID_AUDIENCE`, `ROUTE_SCOPES_INVALID`, `TENANT_MISMATCH`, … |
 | `environment` | `environment` | `live` |
 | `offeringIds` | `offering_ids[]` | `["off_1","off_2"]` |
 | `subscriptionIds` | `subscription_ids[]` | `["sub_1"]` |
@@ -433,5 +457,7 @@ and `AuthorizerResultTtlInSeconds: 60` or less, mirroring
 | `Cannot find module './route-scopes'` after upgrading to 2.7.0 | A hand-built zip without the new file | Zip `route-scopes.js` with the authorizer (and `aws-secret.js`). |
 | 403 with `error: INSUFFICIENT_SCOPE` on a route you thought was open | A broader entry (`ANY /v1/admin/**`, `"*"`) matches it | Add a more specific entry for that route with the scope it needs, or `[]` for none. |
 | A route needs no scope although the map lists it | The entry does not match the real path: different case, a missing segment, `{id}` where the path has two segments | Compare the entry with the path in the method ARN (API Gateway execution log); add `"*"` so unmatched routes still need a scope. |
-| Every call is 403 with `error: INVALID_AUDIENCE` after setting `AFORO_JWT_AUDIENCE` | Tokens carry no `aud` yet, or a different one | Set `AFORO_JWT_AUDIENCE_ALLOW_MISSING=true` until organization-service mints `aud`; compare the list with a decoded token's `aud`. |
+| Every call is 403 with `error: AUDIENCE_NOT_CONFIGURED` after upgrading to 2.8.0 | `AFORO_JWT_AUDIENCE` is not set on `authorizer.js` | Set it to the audience your issuer writes (`https://api.aforo.ai` for Aforo). |
+| JWTs get 401 on `key-authorizer.js` after upgrading to 2.8.0, customer keys still work; log says `AFORO_JWT_AUDIENCE is not set` | The same, on `key-authorizer.js` | Set `AFORO_JWT_AUDIENCE`; with `template.yaml`, leave `AforoJwtAudience` at its default or set it to your audience. |
+| 403 with `error: INVALID_AUDIENCE` (401 on `key-authorizer.js`) | The token's `aud` names none of `AFORO_JWT_AUDIENCE`, or the token has no `aud` | Decode the token and compare `aud` with the list (exact match). `AFORO_JWT_AUDIENCE_ALLOW_MISSING=true` lets tokens without `aud` through while they expire. |
 | Authorizer invocations and cost went up after setting the map | Per-method caching: one cached result per token, method and path | Expected; see the trade-off under [The cache changes when a map is set](#the-cache-changes-when-a-map-is-set). |

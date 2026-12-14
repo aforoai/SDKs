@@ -4,22 +4,61 @@ This monorepo ships five gateway metering plugins (Kong, Apigee, AWS Lambda, Azu
 
 ## Unreleased
 
+### LLM token usage, off by default (Kong 2.9.0, AWS Lambda 2.10.0, Azure APIM 2.8.0, Apigee 3.3.0, MuleSoft 3.5.0)
+
+Token usage of LLM calls proxied through the gateway, by token type (INPUT, OUTPUT, CACHE_READ, CACHE_WRITE, REASONING, disjoint). Rules and shared test fixtures: aforo-metering-sdks `contract/LLM-USAGE-SPEC.md` and `contract/llm-fixtures/` (copied into each plugin's tests). With the option off, every plugin behaves as before.
+
+- **Kong** (`llm_usage_enabled`) and **AWS Lambda** (`LLM_USAGE_ENABLED`, `LLM_USAGE_PATHS`) read OpenAI Chat Completions / Responses, Anthropic Messages and Gemini answers, JSON or streamed (SSE, Gemini's JSON array), without buffering the stream for the client. One compound event per answer to `/api/v1/ingest/compound/batch`. A stream cut early, a provider error mid-stream or a timeout is billed with estimated counts, flagged `metadata.tokens_estimated`. The correlation id is a UUID v5 of the provider's response id (so a gateway and an SDK metering one answer bill it once), else of the gateway's request id.
+- **Azure APIM** (`aforo-compound-llm`) reads buffered JSON answers (no streams, no estimates) in the compound fragment.
+- **Apigee** (KVM `token_metrics`) and **MuleSoft** (`token-metrics`) read the `x-aforo-*-tokens`, `x-aforo-model` and `x-aforo-model-provider` response headers and send one usage event per token type through their existing delivery, keyed `<request id>:tokens:<TYPE>`.
+- Every token event carries a `productType` (default `API`): the ingestor refuses an event without one.
+- After merge: re-sync the Kong deploy copy (aforo-nextgen-docker) and organization-service's bundled copies.
+
 ### Kong 2.8.6: an API key works only on its products; `Retry-After` is the real wait
 
 - **Per-key check.** A key-auth credential Aforo tagged `aforo-product-{productId}` is refused **403** `{"message":"This API key does not grant access to this API"}` on a product whose aforo-metering plugin is tagged for other products only: not billed, no quota check. Before, any key of a customer worked on every product the customer bought (one Kong consumer per customer, one `acl` group per product). MuleSoft and Apigee already check per key. Untagged keys, untagged plugins and JWT callers behave as before; no schema change. Takes effect for keys organization-service pushes once it tags them (changed alongside).
 - **`Retry-After`** on a pre-flight `DENY` is the time until the limit resets (days for a monthly limit), not capped at 60 s; the `DENY` cache is still capped at 60 s. Details: `kong/CHANGELOG.md` 2.8.6.
 
-### Kong 2.8.6: a hard limit holds exactly under load (#21)
+### Kong 2.8.6 and AWS Lambda 2.9.0: a hard limit holds exactly under load (#21)
 
-- The quota check asks the usage-ingestor to hold a batch of calls (`preflight_quota_batch`, default 10) and serves each answer at most the `heldCalls` it returns, instead of reusing an `ALLOW` for 1 s while only one call was held. The 9 December 2026 AWS load test let more calls than a 300-call hard limit through; with a 1 ms cache exactly 300. Needs usage-ingestor #168 (deployed) for `heldCalls`; with an older ingestor the plugin caches by time as before. Details: `kong/CHANGELOG.md` 2.8.6.
-- AWS Lambda 2.9.0 (the same change for the Lambda metering proxy, `PREFLIGHT_QUOTA_BATCH`) is not in this sync.
+- The quota check asks the usage-ingestor to hold a batch of calls (`preflight_quota_batch` / `PREFLIGHT_QUOTA_BATCH`, default 10) and serves each answer at most the `heldCalls` it returns, instead of reusing an `ALLOW` for 1 s while only one call was held. The 9 December 2026 AWS load test let more calls than a 300-call hard limit through; with a 1 ms cache exactly 300. Needs usage-ingestor #168 (deployed) for `heldCalls`; with an older ingestor both plugins cache by time as before. Details: `kong/CHANGELOG.md` 2.8.6, `aws-lambda/CHANGELOG.md` 2.9.0.
 
-### Apigee 3.2.0: the token audience is required (G326)
+### AWS Lambda 2.9.0: a throttled Lambda upstream answers 503, not billed (#22)
 
-**Breaking for gateways that validate Aforo JWTs. Set the audience before upgrading.** Same rule as Kong 2.8.4 below.
+- When AWS will not run the proxy's `UPSTREAM_FUNCTION` (concurrency used up), the client gets `503` with `Retry-After: 1` and the call is not billed. It was a `502` billed as `ERROR`. Found in the 9 December 2026 load test. Details: `aws-lambda/CHANGELOG.md` 2.9.0.
 
-- **Apigee 3.2.0:** `jwt_validation_enabled` requires the new KVM key `jwt_audience` (`https://api.aforo.ai`). `AforoJwtValidation` checks `aud`; a token with another `aud`, or none, gets 401 and is not metered. With `jwt_audience` unset or blank every JWT is refused (`AUDIENCE_NOT_CONFIGURED`). `aforo-metering` is unchanged from 3.1.4. Not run on an Apigee org. Details: `apigee/CHANGELOG.md` 3.2.0.
-- Azure APIM 2.5.0 (the same change for `aforo-jwt-validation`) is not in this sync.
+### AWS Lambda 2.9.0: the metering proxy answers 429 on the Aforo limit
+
+- `aws-lambda/metering-proxy.js`: with `PREFLIGHT_QUOTA_ENABLED=true` (SAM `PreflightQuotaEnabled`, off by default) the proxy asks the usage-ingestor's `/api/v1/quota/check` before calling the upstream and answers `429` with `Retry-After` on `DENY`, for the metrics the call is billed to; MCP `initialize` / `tools/list` are never refused. Fail open by default, prepaid customers fail closed (`503`), circuit breaker: the Kong plugin's rules. Every setting is a `PreflightQuota*` SAM parameter. Run live on 8 December 2026: all four product types passed on an API Gateway stage against production Aforo. Details: `aws-lambda/CHANGELOG.md` 2.9.0.
+- **Billing identity from trusted sources only (behaviour change):** an `AGENTIC_API` goal, an `AI_AGENT` session and an MCP call's agent no longer come from the client's `traceparent`, `x-session-id` or `params._meta.agent_id`; the upstream reports with the Kong plugin's response headers (`x-aforo-trace-id`, `x-aforo-session-id`, `x-aforo-agent-id`, `x-aforo-quantity`); `AGENTIC_API` is no longer inferred from a client trace.
+- `key-authorizer.js`: a customer key with several subscriptions no longer pins every call to the first.
+- `template.yaml` `InstanceName`: one stack per product type in one account and region.
+- Found with a real MCP server and a real AI agent (Bedrock Nova) on 9 December 2026: an upstream timeout is `504` / `TIMEOUT` (was `502` / `ERROR`); a call the upstream never answered counts no AI-agent session; token usage of streamed (SSE) answers is billed; the token provider comes from the model name, and the token event sends `model` / `provider` as event fields (Aforo's Provider was empty). Details: `aws-lambda/CHANGELOG.md` 2.9.0.
+
+### Azure APIM 2.7.0: token quantity, failed MCP tools, malformed MCP requests
+
+Found in the live Azure test on production Aforo, 9 December 2026.
+- **Quantity from `X-Aforo-Quantity`** (it was always 1, so an `AI_AGENT` token metric billed 1 per call), as on Kong, MuleSoft, Apigee and AWS. `aforo-quantity-header` names another header.
+- **An MCP tool that fails inside a 200 is `ERROR`** (`-32001`: `TIMEOUT`), not `SUCCESS`, as Kong 2.8.5.
+- **A POST that is not JSON-RPC 2.0 on an `MCP_SERVER` product gets 400** (`aforo-context`; organization-service writes the same check per product). It used to reach the API unbilled.
+- `aforo-metering` 16,134 of 16,384 bytes. Details: `azure-apim/CHANGELOG.md` 2.7.0.
+
+### Azure APIM 2.6.0: all four product types, customer from the Aforo-provisioned APIM user
+
+- **Customer:** a request whose subscription belongs to the APIM user `aforo-<customer id>` (the user organization-service's key provisioning creates) is billed to that customer, after `aforo-customer-id` and the verified JWT and before the subscription map / subscription id. Until 2.5.0 these requests were billed to the subscription id, which Aforo rejects. Same order in compound, pre-flight and margin guard.
+- **AI_AGENT is metered** (it was dropped), **MCP_SERVER** works as a product type (tool calls only), and the agent, session and trace come from the upstream's `X-Aforo-*` response headers, settings or APIM, never the client's request: the Kong plugin's rules. **Breaking:** a client's `traceparent` no longer makes a call `AGENTIC_API`; set `aforo-product-type`. MCP's agent is no longer `params._meta.agent_id` from the body but the upstream's header or the customer.
+- Tool calls on an `MCP_SERVER` product bill `aforo-default-metric`; `toolName` capped at 64 characters.
+- `aforo-metering` stays one fragment (16,102 of 16,384 bytes) with one event body. No new Named Value. Run live on an APIM Developer-tier instance on 8 December 2026: `scripts/verify-on-apim.sh` (now all four types) passed 15 of 15. Details: `azure-apim/CHANGELOG.md` 2.6.0.
+
+### Azure APIM 2.5.0 and Apigee 3.2.0: the token audience is required (G326); Event Hub forwarder installs on Node 22 (G348)
+
+**Breaking for gateways that validate Aforo JWTs. Set the audience before upgrading.** Same rule as Kong 2.8.4 and AWS Lambda 2.8.0 below.
+
+- **Azure APIM 2.5.0:** `aforo-jwt-validation` requires the new Named Value `aforo-jwt-audience` (`https://api.aforo.ai`).
+- **Apigee 3.2.0:** `jwt_validation_enabled` requires the new KVM key `jwt_audience` (`https://api.aforo.ai`).
+- **Azure APIM 2.5.0, also fixed:** `if` without braces in `jwt-validation-policy.xml` and an unknown trace severity in the margin guard fragment, patterns a live APIM refused in `outbound-policy.xml`. `validate-jwt` had `clock-skew-seconds="30"`, an attribute APIM does not know (it is `clock-skew`), so the 30-second clock skew allowance was 0; now `clock-skew="30"`. `<audiences>` now comes before `<issuers>`, the order APIM requires.
+- **Event Hub forwarder 2.4.0:** `package-lock.json` added (the documented `npm ci` failed without it) and the template runs Node 22 instead of 20. Ran in the Azure Functions runtime with the Event Hubs emulator, including an ingest outage with the Function killed in the middle: no event lost, none stored twice.
+- A live APIM saved this `jwt-validation-policy.xml` (sha256 b2041c7b1ddf), the margin guard fragment and `outbound-policy.xml` on 2 December; no requests went through them. Not run on an Apigee org, and the forwarder has not run on a live Azure subscription.
 
 ### Apigee 3.1.4: usage events and quota checks reach Aforo
 
@@ -30,17 +69,23 @@ This monorepo ships five gateway metering plugins (Kong, Apigee, AWS Lambda, Azu
 - A malformed MCP request body (not JSON-RPC 2.0) gets 400 with a JSON-RPC error instead of reaching the API unbilled, and a body over 1 MB bills as one `tools/call`, as MuleSoft 3.3.0 does.
 - The plugin reads the upstream's JSON-RPC answer (JSON or SSE, up to 1 MB, passed through unchanged) and meters a `tools/call` answered with `isError: true` or a JSON-RPC `error` as `ERROR` (`TIMEOUT` for `-32001`), as Aforo's MCP SDKs do. It used to be `SUCCESS` because only the HTTP status was read. No schema change. Details: `kong/CHANGELOG.md` 2.8.5.
 
-### Kong 2.8.4: the token audience is required (G326)
-
-**Breaking for gateways that validate Aforo JWTs. Set the audience before upgrading.** Aforo's issuer writes `aud` into every OAuth access token (organization-service #171, default `https://api.aforo.ai`, env `AFORO_OAUTH_TOKEN_AUDIENCE`), so the gateways can now refuse a token minted for another service of the same tenant.
-
-- **Kong 2.8.4:** with `jwt_validation_enabled`, `jwt_audience` is required. Unset: JWTs get 500 `AUDIENCE_NOT_CONFIGURED`, and the schema refuses a new config (DB-less Kong will not load the file). New `jwt_audience_check_disabled` (opt-out) and `jwt_audience_allow_missing` (rollout switch), both off by default. Set `jwt_audience: [https://api.aforo.ai]` while still on 2.8.3, then upgrade. Details: `kong/CHANGELOG.md` 2.8.4.
-- AWS Lambda 2.8.0 (the same change for the Lambda authorizers) is not in this sync.
-
 ### MuleSoft 3.3.0: each agent bills as itself; malformed MCP requests are refused
 
 - AI_AGENT and MCP_SERVER events take `agentId` from the agent credential the caller used (introspection's new `agentId`, pricing-service), after the upstream's `X-Aforo-Agent-Id` and before `agent-id` / the product id / the customer. A customer's agents are no longer billed under one id.
 - MCP_SERVER: a request body that is not well-formed JSON-RPC 2.0 (not JSON, no `"jsonrpc": "2.0"`, a repeated `method`, …) is refused with 400 and a JSON-RPC error before the API is called. It used to reach the API unbilled. Kong and Apigee are unchanged. Not run on a live Anypoint org. Details: `mulesoft/CHANGELOG.md` 3.3.0.
+
+### Azure APIM 2.4.1: the metering policy saves on APIM (G348)
+
+- `outbound-policy.xml`: a live APIM instance refused 2.4.0 (an `if` without braces, ambiguous `GetValueOrDefault(name, null)`, `severity="warning"`). Details in `azure-apim/CHANGELOG.md`. organization-service's bundled copy needs the same file.
+
+### Kong 2.8.4 and AWS Lambda 2.8.0: the token audience is required (G326)
+
+**Breaking for gateways that validate Aforo JWTs. Set the audience before upgrading.** Aforo's issuer writes `aud` into every OAuth access token (organization-service #171, default `https://api.aforo.ai`, env `AFORO_OAUTH_TOKEN_AUDIENCE`), so the gateways can now refuse a token minted for another service of the same tenant.
+
+- **Kong 2.8.4:** with `jwt_validation_enabled`, `jwt_audience` is required. Unset: JWTs get 500 `AUDIENCE_NOT_CONFIGURED`, and the schema refuses a new config (DB-less Kong will not load the file). New `jwt_audience_check_disabled` (opt-out) and `jwt_audience_allow_missing` (rollout switch), both off by default. Set `jwt_audience: [https://api.aforo.ai]` while still on 2.8.3, then upgrade. Details: `kong/CHANGELOG.md` 2.8.4.
+- **AWS Lambda 2.8.0:** `authorizer.js` requires `AFORO_JWT_AUDIENCE` (unset: every request is denied, `AUDIENCE_NOT_CONFIGURED`). `key-authorizer.js` checks `aud` for the first time and requires `AFORO_JWT_AUDIENCE` for JWTs (unset: every JWT gets 401; customer keys are not affected). New `AFORO_JWT_AUDIENCE_CHECK_DISABLED` on both; `AFORO_JWT_AUDIENCE_ALLOW_MISSING` now also on `key-authorizer.js`. `template.yaml` passes `AforoJwtAudience` (default `https://api.aforo.ai`) to the authorizer it creates. The metering function is unchanged. Details: `aws-lambda/CHANGELOG.md` 2.8.0.
+- Azure APIM (`jwt-validation-policy.xml`, audiences commented out) and Apigee (`AforoJwtValidation.xml`) do not check `aud`; not changed here.
+- Not run on a live gateway.
 
 ### AWS one-click metering hardening: AWS Lambda 2.7.1, CloudFormation 3.2.2 (G336, G338, G339)
 

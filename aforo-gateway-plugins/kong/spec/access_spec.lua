@@ -2370,7 +2370,8 @@ describe("2.8.0 hardening", function()
     -- ── G335: compound-metering is not packaged ────────────────────
     describe("package contents (G335)", function()
         it("ships only modules the plugin loads, and every listed file exists", function()
-            local f = assert(io.open("kong-plugin-aforo-metering-2.8.6-1.rockspec", "rb"))
+            -- The rockspec carries handler.lua's VERSION (one version, see CHANGELOG).
+            local f = assert(io.open("kong-plugin-aforo-metering-" .. handler.VERSION .. "-1.rockspec", "rb"))
             local src = f:read("*all")
             f:close()
             assert.is_nil(src:find("compound%-metering%.lua"), "compound-metering is still packaged")

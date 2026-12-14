@@ -416,7 +416,7 @@ function resetStub() {
         'W3C traceparent wins over x-trace-id'
     );
 
-    console.log('\nTest A11: end-to-end — traceparent header on non-MCP log entry stamps AGENTIC_API');
+    console.log('\nTest A11: end-to-end — a client traceparent no longer changes the type (2.9.0)');
     {
         resetStub();
         // Access-log message with a W3C traceparent header — non-MCP path.
@@ -439,10 +439,12 @@ function resetStub() {
 
         const posted = JSON.parse(httpStub.bodies[0]);
         const agenticEvent = posted.events[0];
-        assertEquals(agenticEvent.productType, 'AGENTIC_API',
-            'productType stamped from traceparent header');
-        assertEquals(agenticEvent.traceId, '4bf92f3577b34da6a3ce929d0e0e4736',
-            'traceId extracted from W3C traceparent');
+        assertEquals(agenticEvent.productType, 'API',
+            'a client traceparent does not turn the call into AGENTIC_API');
+        assertEquals(agenticEvent.traceId, undefined,
+            'no traceId taken from the client');
+        assertEquals(agenticEvent.trace.traceparent, '00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01',
+            'the client trace still travels in event.trace for correlation');
         assertEquals(agenticEvent.endpointPath, '/v1/orchestrate',
             'endpointPath top-level (descriptor requiredField)');
         assertEquals(agenticEvent.httpMethod, 'POST', 'httpMethod top-level');
@@ -617,8 +619,8 @@ function resetStub() {
             requestId: 'req-out-4', httpMethod: 'POST', resourcePath: '/v1/orchestrate', status: '504', customerId: 'cust-k',
             requestHeaders: { traceparent: '00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01' },
         }));
-        assertEquals(ev.productType, 'AGENTIC_API', 'classified AGENTIC_API');
-        assertEquals(ev.executionStatus, 'TIMEOUT', '504 -> TIMEOUT on AGENTIC_API event');
+        assertEquals(ev.productType, 'API', 'client traceparent does not classify (2.9.0)');
+        assertEquals(ev.executionStatus, 'TIMEOUT', '504 -> TIMEOUT');
     }
 
     console.log('\nTest O4: MCP tool call — 2xx SUCCESS, 504 now TIMEOUT (was ERROR)');
@@ -630,7 +632,8 @@ function resetStub() {
             requestId: 'req-out-5', httpMethod: 'POST', resourcePath: '/mcp', status: '200', customerId: 'cust-k',
             requestBody: mcpBody,
         }));
-        assertEquals(ok.productType, 'MCP_SERVER', 'classified MCP_SERVER');
+        assertEquals(ok.productType, 'API', 'body _meta.agent_id is not an agent (2.9.0): stays PRODUCT_TYPE');
+        assertEquals(ok.agentId, null, 'no agent from the client body');
         assertEquals(ok.executionStatus, 'SUCCESS', 'MCP 200 -> SUCCESS');
         const timeout = await postOne(JSON.stringify({
             requestId: 'req-out-6', httpMethod: 'POST', resourcePath: '/mcp', status: '504', customerId: 'cust-k',

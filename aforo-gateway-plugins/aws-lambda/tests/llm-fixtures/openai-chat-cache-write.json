@@ -1,0 +1,36 @@
+{
+  "id": "chatcmpl-AFX1fixture0009",
+  "object": "chat.completion",
+  "created": 1765440000,
+  "model": "o4-mini-2025-04-16",
+  "service_tier": "default",
+  "system_fingerprint": "fp_fixture",
+  "choices": [
+    {
+      "index": 0,
+      "message": {
+        "role": "assistant",
+        "content": "Paris is the capital of France.",
+        "refusal": null
+      },
+      "logprobs": null,
+      "finish_reason": "stop"
+    }
+  ],
+  "usage": {
+    "prompt_tokens": 1200,
+    "completion_tokens": 300,
+    "total_tokens": 1500,
+    "prompt_tokens_details": {
+      "cached_tokens": 1024,
+      "audio_tokens": 0,
+      "cache_write_tokens": 100
+    },
+    "completion_tokens_details": {
+      "reasoning_tokens": 128,
+      "audio_tokens": 0,
+      "accepted_prediction_tokens": 0,
+      "rejected_prediction_tokens": 0
+    }
+  }
+}

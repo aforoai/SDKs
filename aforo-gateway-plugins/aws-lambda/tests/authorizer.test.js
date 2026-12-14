@@ -40,9 +40,11 @@ function sign(claims, kid = 'k1') {
     return `${h}.${p}.${s}`;
 }
 const now = () => Math.floor(Date.now() / 1000);
+// As organization-service mints it: every token carries aud. { aud: undefined } leaves it out.
+const AUD = 'https://api.aforo.ai';
 const token = (over = {}) => sign({
     sub: 'cust-1', customer_id: 'cust-1', tenant_id: 't1', key_id: 'key-9', jti: crypto.randomUUID(),
-    iss: ISS, exp: now() + 900, ...over,
+    iss: ISS, aud: AUD, exp: now() + 900, ...over,
 }, over.__kid || 'k1');
 
 // ── JWKS server ──
@@ -102,6 +104,7 @@ async function run() {
     process.env.AFORO_JWKS_URI = `http://127.0.0.1:${jwksPort}/jwks`;
     process.env.AFORO_JWT_ISSUER = ISS;
     process.env.AFORO_TENANT_ID = 't1';
+    process.env.AFORO_JWT_AUDIENCE = AUD;
     const auth = require('../authorizer');
     const T = auth._test;
     const call = (tok) => auth.handler({ authorizationToken: `Bearer ${tok}`, methodArn: METHOD_ARN });
@@ -515,12 +518,21 @@ async function run() {
     console.log('\nG326: audience (AFORO_JWT_AUDIENCE)');
     const warns = [];
     const realWarn = console.warn;
-    const setAud = (aud, allowMissing) => {
+    const audErrors = [];
+    const realConsoleError = console.error;
+    const setAud = (aud, allowMissing, checkDisabled) => {
         T.reset();
         if (aud === undefined) delete process.env.AFORO_JWT_AUDIENCE; else process.env.AFORO_JWT_AUDIENCE = aud;
         if (allowMissing === undefined) delete process.env.AFORO_JWT_AUDIENCE_ALLOW_MISSING;
         else process.env.AFORO_JWT_AUDIENCE_ALLOW_MISSING = allowMissing;
+        if (checkDisabled === undefined) delete process.env.AFORO_JWT_AUDIENCE_CHECK_DISABLED;
+        else process.env.AFORO_JWT_AUDIENCE_CHECK_DISABLED = checkDisabled;
     };
+    const noAud = () => token({ aud: undefined });
+
+    setAud(AUD);
+    p = await call(token());
+    assertEquals(effect(p), 'Allow', 'the token organization-service mints, against its default audience → Allow');
 
     setAud('https://api.smartai.com, aforo-gateway');
     p = await call(token({ aud: 'aforo-gateway' }));
@@ -534,16 +546,18 @@ async function run() {
     assertEquals(effect(p), 'Deny', 'wrong aud (array) → Deny');
     p = await call(token({ aud: 'aforo-gateway-2' }));
     assertEquals(effect(p), 'Deny', 'aud must equal an accepted audience, not start with one');
-    p = await call(token());
+    p = await call(noAud());
     assertEquals(effect(p), 'Deny', 'no aud → Deny');
     assertEquals(p.context.error, 'INVALID_AUDIENCE', 'missing aud also says INVALID_AUDIENCE');
+    p = await call(token({ aud: null }));
+    assertEquals(effect(p), 'Deny', 'aud: null → Deny, as a missing aud');
     for (const [odd, what] of [[[], 'an empty array'], ['', 'an empty string'], [42, 'a number'], [{ a: 1 }, 'an object']]) {
         p = await call(token({ aud: odd }));
         assertEquals(effect(p), 'Deny', `aud that is ${what} → Deny`);
     }
 
     setAud('aforo-gateway', 'true');
-    p = await call(token());
+    p = await call(noAud());
     assertEquals(effect(p), 'Allow', 'ALLOW_MISSING=true: no aud → Allow');
     p = await call(token({ aud: 'someone-else' }));
     assertEquals(effect(p), 'Deny', 'ALLOW_MISSING=true: wrong aud → still Deny');
@@ -552,26 +566,44 @@ async function run() {
     p = await call(token({ aud: 'aforo-gateway' }));
     assertEquals(effect(p), 'Allow', 'ALLOW_MISSING=true: right aud → Allow');
     setAud('aforo-gateway', 'yes');
-    p = await call(token());
+    p = await call(noAud());
     assertEquals(effect(p), 'Deny', 'only the exact value "true" allows a missing aud');
     setAud('aforo-gateway', 'false');
-    p = await call(token());
+    p = await call(noAud());
     assertEquals(effect(p), 'Deny', 'ALLOW_MISSING=false: no aud → Deny');
 
+    // Required since 2.8.0: without AFORO_JWT_AUDIENCE nothing is allowed.
     setAud(undefined);
+    console.error = (...a) => audErrors.push(a.join(' '));
+    p = await call(token());
+    const p2 = await call(noAud());
+    console.error = realConsoleError;
+    assert(effect(p) === 'Deny' && effect(p2) === 'Deny', 'AFORO_JWT_AUDIENCE unset → every token is denied');
+    assertEquals(p.context.error, 'AUDIENCE_NOT_CONFIGURED', 'the Deny says AUDIENCE_NOT_CONFIGURED');
+    assertEquals(p2.context.error, 'AUDIENCE_NOT_CONFIGURED', 'also for a token without aud');
+    assertEquals(audErrors.filter((w) => w.includes('AFORO_JWT_AUDIENCE is not set')).length, 1, 'unset → logged once per container, not per request');
+    setAud(' , ');
+    p = await call(token());
+    assertEquals(p.context.error, 'AUDIENCE_NOT_CONFIGURED', 'a value with no audience in it counts as unset');
+    setAud(undefined, 'true');
+    p = await call(noAud());
+    assertEquals(p.context.error, 'AUDIENCE_NOT_CONFIGURED', 'ALLOW_MISSING alone does not replace the audience list');
+
+    // The explicit opt-out.
+    setAud(undefined, undefined, 'true');
     console.warn = (...a) => warns.push(a.join(' '));
     p = await call(token({ aud: 'anything' }));
-    const p2 = await call(token());
+    const p3 = await call(noAud());
     console.warn = realWarn;
-    assert(effect(p) === 'Allow' && effect(p2) === 'Allow', 'AFORO_JWT_AUDIENCE unset → aud is not checked');
-    assertEquals(warns.filter((w) => w.includes('AFORO_JWT_AUDIENCE is not set')).length, 1, 'unset → warned once per container, not per request');
-    setAud(' , ');
-    p = await call(token({ aud: 'anything' }));
-    assertEquals(effect(p), 'Allow', 'a value with no audience in it counts as unset');
-    setAud(undefined, 'true');
-    p = await call(token({ aud: 'anything' }));
-    assertEquals(effect(p), 'Allow', 'ALLOW_MISSING alone (no audience list) checks nothing');
-    setAud(undefined);
+    assert(effect(p) === 'Allow' && effect(p3) === 'Allow', 'AFORO_JWT_AUDIENCE_CHECK_DISABLED=true → aud is not checked');
+    assertEquals(warns.filter((w) => w.includes('AFORO_JWT_AUDIENCE_CHECK_DISABLED=true')).length, 1, 'the opt-out is logged once per container');
+    setAud(undefined, undefined, 'yes');
+    p = await call(token());
+    assertEquals(p.context.error, 'AUDIENCE_NOT_CONFIGURED', 'only the exact value "true" disables the check');
+    setAud('aforo-gateway', undefined, 'true');
+    p = await call(token({ aud: 'someone-else' }));
+    assertEquals(p.context.error, 'INVALID_AUDIENCE', 'CHECK_DISABLED does not switch off a configured audience');
+    setAud(AUD);
 
     jwksServer.close();
     redisServer.close();

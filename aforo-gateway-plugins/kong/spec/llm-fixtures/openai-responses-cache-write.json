@@ -1,0 +1,35 @@
+{
+  "id": "resp_fixture0008",
+  "object": "response",
+  "created_at": 1765440002,
+  "status": "completed",
+  "model": "o4-mini-2025-04-16",
+  "service_tier": "default",
+  "output": [
+    {
+      "type": "message",
+      "id": "msg_fixture",
+      "status": "completed",
+      "role": "assistant",
+      "content": [
+        {
+          "type": "output_text",
+          "text": "Use a hash map.",
+          "annotations": []
+        }
+      ]
+    }
+  ],
+  "usage": {
+    "input_tokens": 12000,
+    "input_tokens_details": {
+      "cached_tokens": 4000,
+      "cache_write_tokens": 7000
+    },
+    "output_tokens": 800,
+    "output_tokens_details": {
+      "reasoning_tokens": 200
+    },
+    "total_tokens": 12800
+  }
+}

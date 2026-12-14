@@ -29,7 +29,12 @@
                                  (aforo-jwt-payload, which only
                                  aforo-jwt-validation sets, after validate-jwt
                                  has checked signature, issuer and expiry)
-                              3. the subscription map, looked up by
+                              3. the APIM user that owns the subscription,
+                                 when its id is "aforo-" + the customer id
+                                 (1 to 64 characters after the prefix):
+                                 Aforo's key provisioning creates its users
+                                 that way (2.6.0)
+                              4. the subscription map, looked up by
                                  context.Subscription.Id
                             Never the subscription KEY (a secret), never a
                             request header, never a placeholder.
@@ -37,9 +42,19 @@
                             blank or "none" = API).
     aforo-metric-mappings — endpoint-to-metric rules for aforo-metering.
     aforo-default-metric  — metric for requests no rule matches.
-    aforo-mcp-body        — the request body, captured only when the Named
-                            Value aforo-mcp-enabled is "true" and the method
-                            is POST.
+    aforo-mcp-body        — the request body, captured only for a POST and
+                            only when the Named Value aforo-mcp-enabled is
+                            "true" or the product type is MCP_SERVER (2.6.0).
+    aforo-mcp-invalid     — on an MCP_SERVER product, a POST whose body is not
+                            JSON-RPC 2.0 gets 400 with a JSON-RPC error and
+                            never reaches the API (2.7.0, as Kong 2.8.5 and
+                            MuleSoft): -32700 "Parse error" for an empty body or
+                            one that is not JSON, -32600 "Invalid Request" for
+                            JSON that is not a JSON-RPC 2.0 message or a
+                            non-empty batch of them. A message has "jsonrpc":
+                            "2.0" and a "method", or is a response to a server
+                            request (an "id" and a "result" or "error"). Until
+                            2.6.0 such a request reached the API unbilled.
 
   Named Values this fragment references. All five must EXIST (APIM rejects a
   policy that references an undefined Named Value); use the value "none" to
@@ -86,6 +101,8 @@
             var fromJwt = Convert.ToString(payload["customer_id"]);
             if (fromJwt != null && fromJwt.Trim().Length > 0) { return "jwt"; }
         }
+        var u = context.User != null ? context.User.Id : "";
+        if (u != null && u.StartsWith("aforo-", StringComparison.Ordinal) && u.Length > 6 && u.Length <= 70) { return "user"; }
         if (context.Subscription == null || string.IsNullOrEmpty(context.Subscription.Id)) { return "none"; }
         return "map";
     }" />
@@ -120,6 +137,7 @@
             var fromJwt = Convert.ToString(payload["customer_id"]);
             if (fromJwt != null && fromJwt.Trim().Length > 0) { return fromJwt.Trim(); }
         }
+        if (Convert.ToString(context.Variables["aforo-customer-source"]) == "user") { return context.User.Id.Substring(6); }
         if (context.Subscription == null || string.IsNullOrEmpty(context.Subscription.Id)) { return ""; }
         if (context.Variables.ContainsKey("aforo-customer-map-cached")) {
             var hit = Convert.ToString(context.Variables["aforo-customer-map-cached"]);
@@ -161,8 +179,41 @@
         return v;
     }" />
     <choose>
-        <when condition="@("{{aforo-mcp-enabled}}" == "true" && context.Request.Method == "POST" && context.Request.Body != null)">
+        <when condition="@(("{{aforo-mcp-enabled}}" == "true" || Convert.ToString(context.Variables["aforo-product-type"]) == "MCP_SERVER") && context.Request.Method == "POST" && context.Request.Body != null)">
             <set-variable name="aforo-mcp-body" value="@(context.Request.Body.As<string>(preserveContent: true))" />
+        </when>
+    </choose>
+    <choose>
+        <when condition="@(Convert.ToString(context.Variables["aforo-product-type"]) == "MCP_SERVER" && context.Request.Method == "POST")">
+            <set-variable name="aforo-mcp-invalid" value="@{
+        var t = Convert.ToString(context.Variables.GetValueOrDefault<object>("aforo-mcp-body", ""));
+        t = t == null ? "" : t.Trim();
+        if (t.Length == 0) { return "-32700"; }
+        var n = 0;
+        try {
+            var j = JToken.Parse(t);
+            foreach (var m in (t.StartsWith("[") ? j : JToken.Parse("[" + t + "]"))) {
+                n = n + 1;
+                if (Convert.ToString(m["jsonrpc"]) != "2.0") { return "-32600"; }
+                if (m["method"] == null && (m["id"] == null || (m["result"] == null && m["error"] == null))) { return "-32600"; }
+            }
+        } catch { return n == 0 ? "-32700" : "-32600"; }
+        return n == 0 ? "-32600" : "";
+    }" />
+            <choose>
+                <when condition="@(Convert.ToString(context.Variables["aforo-mcp-invalid"]).Length > 0)">
+                    <return-response>
+                        <set-status code="400" reason="Bad Request" />
+                        <set-header name="Content-Type" exists-action="override">
+                            <value>application/json</value>
+                        </set-header>
+                        <set-body>@{
+        var c = Convert.ToString(context.Variables["aforo-mcp-invalid"]);
+        return "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":" + c + ",\"message\":\"" + (c == "-32700" ? "Parse error" : "Invalid Request") + "\"}}";
+    }</set-body>
+                    </return-response>
+                </when>
+            </choose>
         </when>
     </choose>
 </fragment>

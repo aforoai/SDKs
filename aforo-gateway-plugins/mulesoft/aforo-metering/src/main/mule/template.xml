@@ -141,6 +141,7 @@
                 <set-variable variableName="aforoPropAgentId" value="={{agent-id}}"/>
                 <set-variable variableName="aforoPropTraceIdHeader" value="={{trace-id-header}}"/>
                 <set-variable variableName="aforoPropStatusOutcomes" value="={{status-outcomes}}"/>
+                <set-variable variableName="aforoPropTokenMetrics" value="={{token-metrics}}"/>
                 <set-variable variableName="aforoPropExcludePaths" value="={{exclude-paths}}"/>
                 <set-variable variableName="aforoPropExcludeStatusCodes" value="={{exclude-status-codes}}"/>
                 <set-variable variableName="aforoPropQuotaEnabled" value="={{quota-enabled}}"/>
@@ -284,6 +285,23 @@ var statusOutcomes = outcomePairs reduce ((kv, acc = {}) -> do {
   if ((code matches /[2-5][0-9][0-9]/) and (OUTCOMES contains outcome)) ((acc - code) ++ {(code): outcome}) else acc
 })
 
+// ── token-metrics: the metric of each LLM token type (3.5.0) ──
+// {"INPUT": "...", ...}; a type left out, or given an unusable name, keeps
+// the AI Agent default. Type names are case-insensitive.
+var TOKEN_METRIC_DEFAULTS = {INPUT: "Agent Input Tokens", OUTPUT: "Agent Output Tokens",
+  CACHE_READ: "Agent Cache Read Tokens", CACHE_WRITE: "Agent Cache Write Tokens", REASONING: "Agent Reasoning Tokens"}
+var tokenMetricsText = prop(vars.aforoPropTokenMetrics)
+var tokenMetricsParsed = if (tokenMetricsText == "") {} else (dw::Runtime::try(() -> read(tokenMetricsText, "application/json")).result default "invalid")
+var tokenMetricsGiven = if (tokenMetricsParsed is Object) (tokenMetricsParsed mapObject ((v, k) -> {(upper(trim(k as String))): v})) else {}
+fun usableMetric(v) = (v is String) and (trim(v) != "") and (sizeOf(trim(v)) <= 255) and (not (trim(v) contains /[\x00-\x1F\x7F]/))
+var tokenMetrics = TOKEN_METRIC_DEFAULTS mapObject ((dflt, tokenKey) -> do {
+  var given = tokenMetricsGiven[tokenKey as String]
+  ---
+  {(tokenKey): if (usableMetric(given)) trim(given) else dflt}
+})
+var badTokenTypes = (keysOf(TOKEN_METRIC_DEFAULTS) map ($ as String))
+  filter ((t) -> (tokenMetricsGiven[t] != null) and (not usableMetric(tokenMetricsGiven[t])))
+
 var endpoint = prop(vars.aforoPropAforoEndpoint)
 var apiKey = prop(vars.aforoPropAforoApiKey)
 var productId = prop(vars.aforoPropAforoProductId)
@@ -322,6 +340,7 @@ var problems =
   agentId: prop(vars.aforoPropAgentId),
   traceIdHeader: if (prop(vars.aforoPropTraceIdHeader) == "") "X-Aforo-Trace-Id" else prop(vars.aforoPropTraceIdHeader),
   statusOutcomes: statusOutcomes,
+  tokenMetrics: tokenMetrics,
   excludePaths:
     if (isEmpty(excludePathEntries)) DEFAULT_EXCLUDE_PATHS
     else if ((sizeOf(excludePathEntries) == 1) and (lower(excludePathEntries[0]) == "none")) []
@@ -340,6 +359,8 @@ var problems =
   problems: problems,
   warnings:
     (if (mappingsParsed == "invalid") ["metric-mappings is not valid JSON; ignored"] else []) ++
+    (if ((tokenMetricsText != "") and (not (tokenMetricsParsed is Object))) ["token-metrics is not a JSON object; the default token metrics are used"] else []) ++
+    (badTokenTypes map ((t) -> "token-metrics: unusable metric name for " ++ t ++ "; its default is used")) ++
     (badRules map ((r) -> "metric-mappings rule " ++ write(r.pathPattern default null, "application/json") ++ " skipped (no metricName, or not a supported Lua pattern)"))
 }]]></ee:set-variable>
                     </ee:variables>
@@ -1378,6 +1399,51 @@ var plainEvents = if ((skipReason != null) or (not plan.plain) or (plainProblem 
     (traceId: aiSessionId) if (plan.productType == "AI_AGENT")
   }]
 
+// ── LLM token usage the upstream reports (3.5.0; aforo-metering-sdks
+// contract/LLM-USAGE-SPEC.md, section 9) ──
+// RESPONSE headers with disjoint counts: x-aforo-input-tokens,
+// x-aforo-output-tokens, x-aforo-cache-read-tokens, x-aforo-cache-write-tokens,
+// x-aforo-reasoning-tokens; and x-aforo-model (cut to 128 characters) and
+// x-aforo-model-provider (cut to 64). A count that is missing, empty or not a
+// non-negative integer reads as 0 (an unusable value is reported in
+// "dropped"). Each type above 0 adds one event, in this order, with the
+// identity of the call's first event (customer, product type, agent,
+// session, trace, tool) so it passes the same checks; metricName from
+// token-metrics; idempotencyKey = request id + ":tokens:" + type. A call
+// that bills nothing bills no tokens. All counts 0: no token event.
+var TOKEN_TYPES = [
+  {tokenType: "INPUT", header: "x-aforo-input-tokens", metric: "Agent Input Tokens"},
+  {tokenType: "OUTPUT", header: "x-aforo-output-tokens", metric: "Agent Output Tokens"},
+  {tokenType: "CACHE_READ", header: "x-aforo-cache-read-tokens", metric: "Agent Cache Read Tokens"},
+  {tokenType: "CACHE_WRITE", header: "x-aforo-cache-write-tokens", metric: "Agent Cache Write Tokens"},
+  {tokenType: "REASONING", header: "x-aforo-reasoning-tokens", metric: "Agent Reasoning Tokens"}
+]
+var tokenBase = (toolEvents ++ plainEvents)[0]
+var tokenReads = TOKEN_TYPES map ((t) -> do {
+  var raw = trim(header(attributes.headers, t.header) default "")
+  var ok = raw matches /[0-9]+/
+  ---
+  {
+    tokenType: t.tokenType,
+    metric: (cfg.tokenMetrics default {})[t.tokenType] default t.metric,
+    count: if (ok) (raw as Number) else 0,
+    bad: if ((raw == "") or ok) null else ("unusable " ++ t.header ++ " response header (not a non-negative integer)")
+  }
+})
+var tokenModel = escaped(trim(header(attributes.headers, "x-aforo-model") default ""), 128)
+var tokenProvider = escaped(trim(header(attributes.headers, "x-aforo-model-provider") default ""), 64)
+var tokenEvents = if (tokenBase == null) []
+  else (tokenReads filter ($.count > 0)) map ((t) ->
+    (tokenBase - "executionDurationMs" - "metricName" - "quantity" - "idempotencyKey") ++ {
+      metricName: t.metric,
+      quantity: t.count,
+      idempotencyKey: requestId ++ ":tokens:" ++ t.tokenType,
+      tokenType: t.tokenType,
+      (model: tokenModel) if (tokenModel != ""),
+      (provider: tokenProvider) if (tokenProvider != "")
+    })
+var tokenProblems = if (tokenBase == null) [] else ((tokenReads filter ($.bad != null)) map $.bad)
+
 // ── Common fields, then the checks the ingestor would apply ──
 var endpointPath = do {
   var p = escaped(req.path, 512)
@@ -1385,7 +1451,7 @@ var endpointPath = do {
   if (p == "") "/" else p
 }
 var executionStatus = outcomeOf(status)
-var built = (toolEvents ++ plainEvents) map ((e) -> e ++ {
+var built = (toolEvents ++ plainEvents ++ tokenEvents) map ((e) -> e ++ {
   endpointPath: endpointPath,
   httpMethod: if (sizeOf(req.method default "") > 16) req.method[0 to 15] else (req.method default ""),
   statusCode: status,
@@ -1402,7 +1468,8 @@ var built = (toolEvents ++ plainEvents) map ((e) -> e ++ {
     status_code: status,
     response_time_ms: elapsed,
     productId: cfg.productId,
-    (keyId: identity.keyId) if ((identity != null) and (identity.keyId != null))
+    (keyId: identity.keyId) if ((identity != null) and (identity.keyId != null)),
+    (unit: "tokens") if (e.tokenType != null)
   }
 })
 fun problemOf(e) = do {
@@ -1424,6 +1491,7 @@ var checked = built map ((e) -> do {
 var ready = (checked filter ($.problem == null)) map $.event
 var dropped = ((checked filter ($.problem != null)) map $.problem)
   ++ (if (toolProblem != null) [toolProblem] else []) ++ (if (plainProblem != null) [plainProblem] else [])
+  ++ tokenProblems
 ---
 {
   events: ready,
@@ -2241,6 +2309,51 @@ var plainEvents = if ((skipReason != null) or (not plan.plain) or (plainProblem 
     (traceId: aiSessionId) if (plan.productType == "AI_AGENT")
   }]
 
+// ── LLM token usage the upstream reports (3.5.0; aforo-metering-sdks
+// contract/LLM-USAGE-SPEC.md, section 9) ──
+// RESPONSE headers with disjoint counts: x-aforo-input-tokens,
+// x-aforo-output-tokens, x-aforo-cache-read-tokens, x-aforo-cache-write-tokens,
+// x-aforo-reasoning-tokens; and x-aforo-model (cut to 128 characters) and
+// x-aforo-model-provider (cut to 64). A count that is missing, empty or not a
+// non-negative integer reads as 0 (an unusable value is reported in
+// "dropped"). Each type above 0 adds one event, in this order, with the
+// identity of the call's first event (customer, product type, agent,
+// session, trace, tool) so it passes the same checks; metricName from
+// token-metrics; idempotencyKey = request id + ":tokens:" + type. A call
+// that bills nothing bills no tokens. All counts 0: no token event.
+var TOKEN_TYPES = [
+  {tokenType: "INPUT", header: "x-aforo-input-tokens", metric: "Agent Input Tokens"},
+  {tokenType: "OUTPUT", header: "x-aforo-output-tokens", metric: "Agent Output Tokens"},
+  {tokenType: "CACHE_READ", header: "x-aforo-cache-read-tokens", metric: "Agent Cache Read Tokens"},
+  {tokenType: "CACHE_WRITE", header: "x-aforo-cache-write-tokens", metric: "Agent Cache Write Tokens"},
+  {tokenType: "REASONING", header: "x-aforo-reasoning-tokens", metric: "Agent Reasoning Tokens"}
+]
+var tokenBase = (toolEvents ++ plainEvents)[0]
+var tokenReads = TOKEN_TYPES map ((t) -> do {
+  var raw = trim(header(attributes.headers, t.header) default "")
+  var ok = raw matches /[0-9]+/
+  ---
+  {
+    tokenType: t.tokenType,
+    metric: (cfg.tokenMetrics default {})[t.tokenType] default t.metric,
+    count: if (ok) (raw as Number) else 0,
+    bad: if ((raw == "") or ok) null else ("unusable " ++ t.header ++ " response header (not a non-negative integer)")
+  }
+})
+var tokenModel = escaped(trim(header(attributes.headers, "x-aforo-model") default ""), 128)
+var tokenProvider = escaped(trim(header(attributes.headers, "x-aforo-model-provider") default ""), 64)
+var tokenEvents = if (tokenBase == null) []
+  else (tokenReads filter ($.count > 0)) map ((t) ->
+    (tokenBase - "executionDurationMs" - "metricName" - "quantity" - "idempotencyKey") ++ {
+      metricName: t.metric,
+      quantity: t.count,
+      idempotencyKey: requestId ++ ":tokens:" ++ t.tokenType,
+      tokenType: t.tokenType,
+      (model: tokenModel) if (tokenModel != ""),
+      (provider: tokenProvider) if (tokenProvider != "")
+    })
+var tokenProblems = if (tokenBase == null) [] else ((tokenReads filter ($.bad != null)) map $.bad)
+
 // ── Common fields, then the checks the ingestor would apply ──
 var endpointPath = do {
   var p = escaped(req.path, 512)
@@ -2248,7 +2361,7 @@ var endpointPath = do {
   if (p == "") "/" else p
 }
 var executionStatus = outcomeOf(status)
-var built = (toolEvents ++ plainEvents) map ((e) -> e ++ {
+var built = (toolEvents ++ plainEvents ++ tokenEvents) map ((e) -> e ++ {
   endpointPath: endpointPath,
   httpMethod: if (sizeOf(req.method default "") > 16) req.method[0 to 15] else (req.method default ""),
   statusCode: status,
@@ -2265,7 +2378,8 @@ var built = (toolEvents ++ plainEvents) map ((e) -> e ++ {
     status_code: status,
     response_time_ms: elapsed,
     productId: cfg.productId,
-    (keyId: identity.keyId) if ((identity != null) and (identity.keyId != null))
+    (keyId: identity.keyId) if ((identity != null) and (identity.keyId != null)),
+    (unit: "tokens") if (e.tokenType != null)
   }
 })
 fun problemOf(e) = do {
@@ -2287,6 +2401,7 @@ var checked = built map ((e) -> do {
 var ready = (checked filter ($.problem == null)) map $.event
 var dropped = ((checked filter ($.problem != null)) map $.problem)
   ++ (if (toolProblem != null) [toolProblem] else []) ++ (if (plainProblem != null) [plainProblem] else [])
+  ++ tokenProblems
 ---
 {
   events: ready,

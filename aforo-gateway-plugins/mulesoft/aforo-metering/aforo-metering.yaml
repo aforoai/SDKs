@@ -1,4 +1,4 @@
-# Aforo Usage Metering — policy definition (Mule 4 custom policy, 3.4.0).
+# Aforo Usage Metering — policy definition (Mule 4 custom policy, 3.5.0).
 #
 # API Manager renders the configuration form from this file, and Aforo's
 # deploy (organization-service) writes these properties on every API
@@ -147,6 +147,13 @@ configuration:
   - propertyName: status-outcomes
     name: executionStatus Overrides
     description: 'JSON object of HTTP status to executionStatus, e.g. {"404":"VALIDATION_FAILED"}. The older "404=VALIDATION_FAILED,429=ERROR" form is read too.'
+    type: string
+    optional: true
+    sensitive: false
+    allowMultiple: false
+  - propertyName: token-metrics
+    name: LLM Token Metrics
+    description: 'Metric of each LLM token type the upstream reports in x-aforo-*-tokens response headers, a JSON object, e.g. {"INPUT":"Agent Input Tokens","OUTPUT":"Agent Output Tokens"}. Types: INPUT, OUTPUT, CACHE_READ, CACHE_WRITE, REASONING. A type left out keeps its default: Agent Input Tokens, Agent Output Tokens, Agent Cache Read Tokens, Agent Cache Write Tokens, Agent Reasoning Tokens.'
     type: string
     optional: true
     sensitive: false

@@ -195,6 +195,54 @@ async function run() {
     assertEquals(pq.build429Response(r).headers['Retry-After'], '3', 'Retry-After from the remaining wait');
     assertEquals(pq._test.cache.get(k4).data.retryAfterMs, 30000, 'cached entry itself not mutated');
 
+    console.log('\n#21: a check asks for a batch and an answer serves at most heldCalls calls');
+    pq._test.reset(); h.calls = []; h.body = JSON.stringify({ data: { decision: 'ALLOW', heldCalls: 3 } });
+    for (let i = 0; i < 3; i++) await pq.checkPreFlightQuota(pc, 'b1', 'calls');
+    assertEquals(h.calls.length, 1, '3 held calls: 3 calls served by one check');
+    assertEquals(JSON.parse(h.calls[0].written).batch, 10, 'batch 10 asked by default');
+    await pq.checkPreFlightQuota(pc, 'b1', 'calls');
+    assertEquals(h.calls.length, 2, '4th call asks again (was reused for 1 s, past the limit under load)');
+
+    pq._test.reset(); h.calls = []; h.body = JSON.stringify({ data: { decision: 'ALLOW', heldCalls: 1 } });
+    await pq.checkPreFlightQuota(pc, 'b2', 'calls');
+    await pq.checkPreFlightQuota(pc, 'b2', 'calls');
+    assert(h.calls.length === 2 && pq._test.cache.size === 0, 'heldCalls 1: never reused');
+
+    pq._test.reset(); h.calls = []; h.body = JSON.stringify({ data: { decision: 'WARN', heldCalls: 0 } });
+    await pq.checkPreFlightQuota(pc, 'b3', 'calls');
+    await pq.checkPreFlightQuota(pc, 'b3', 'calls');
+    assertEquals(h.calls.length, 2, 'heldCalls 0: not reused');
+
+    pq._test.reset(); h.calls = []; h.body = JSON.stringify({ data: { decision: 'ALLOW', heldCalls: 50 } });
+    await pq.checkPreFlightQuota(pc, 'b4', 'calls');
+    e = pq._test.cache.values().next().value;
+    assert(e.usesLeft === 49 && e.expiresAt - Date.now() > 29000 && e.expiresAt - Date.now() <= 30000,
+        'held calls kept 30 s by default (inside the 120 s hold)');
+    pq._test.reset();
+    await pq.checkPreFlightQuota({ ...pc, heldCacheTtlMs: 1 }, 'b4', 'calls');
+    await new Promise((res) => setTimeout(res, 5));
+    await pq.checkPreFlightQuota({ ...pc, heldCacheTtlMs: 1 }, 'b4', 'calls');
+    assertEquals(h.calls.length, 3, 'unspent held calls expire after heldCacheTtlMs');
+
+    pq._test.reset(); h.calls = []; h.body = JSON.stringify({ data: { decision: 'ALLOW' } });
+    await pq.checkPreFlightQuota(pc, 'b5', 'calls');
+    for (let i = 0; i < 20; i++) await pq.checkPreFlightQuota(pc, 'b5', 'calls');
+    assertEquals(h.calls.length, 1, 'no heldCalls (older ingestor): reused for allowCacheTtlMs as before');
+
+    pq._test.reset(); h.calls = [];
+    await pq.checkPreFlightQuota({ ...pc, batch: 1 }, 'b6', 'calls');
+    assertEquals(JSON.parse(h.calls[0].written).batch, undefined, 'batch 1: no batch sent');
+    await pq.checkPreFlightQuota({ ...pc, batch: 500 }, 'b7', 'calls');
+    assertEquals(JSON.parse(h.calls[1].written).batch, 100, 'batch capped at 100');
+    await pq.checkPreFlightQuota(pc, 'b8', 'sessions', 0);
+    const sent = JSON.parse(h.calls[2].written);
+    assert(sent.batch === undefined && sent.estimatedQuantity === 0, 'session estimate 0: no batch');
+
+    pq._test.reset(); h.calls = []; h.body = JSON.stringify({ data: { decision: 'DENY', heldCalls: 5, retryAfterMs: 30000 } });
+    await pq.checkPreFlightQuota(pc, 'b9', 'calls');
+    e = pq._test.cache.values().next().value;
+    assert(e.usesLeft === undefined && e.expiresAt - Date.now() > 25000, 'DENY cached by time as before, heldCalls ignored');
+
     console.log(`\n── Results: ${passed} passed, ${failed} failed ──`);
     process.exit(failed ? 1 : 0);
 }

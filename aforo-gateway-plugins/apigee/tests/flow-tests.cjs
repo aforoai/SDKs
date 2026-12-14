@@ -720,6 +720,204 @@ test('refused or unmetered calls publish nothing', () => {
 });
 
 // ─────────────────────────────────────────────────────────────────────────
+section('LLM token usage (x-aforo-*-tokens response headers, LLM-USAGE-SPEC section 9)');
+
+// Apigee reads response.header.<name> without regard to case; the simulator
+// matches names exactly, so these tests send the spec's lower-case names.
+const ALL_TOKENS = {
+    'x-aforo-input-tokens': '176', 'x-aforo-output-tokens': '172', 'x-aforo-cache-read-tokens': '1024',
+    'x-aforo-cache-write-tokens': '64', 'x-aforo-reasoning-tokens': '128',
+    'x-aforo-model': 'o4-mini-2025-04-16', 'x-aforo-model-provider': 'openai'
+};
+const tokenEventsOf = (r) => r.events.filter((e) => e.tokenType !== undefined);
+
+test('tokens: one event per type above 0, in the order INPUT, OUTPUT, CACHE_READ, CACHE_WRITE, REASONING, after the call event', () => {
+    const r = call(newEnv(), { headers: KEY, messageid: 'rrt-tok', upstream: { status: 200, headers: ALL_TOKENS } });
+    assert.strictEqual(r.ingestCalls.length, 1, 'one batch: the call and its tokens');
+    assert.strictEqual(r.events.length, 6);
+    assert.strictEqual(r.events[0].metricName, 'payments.calls');
+    assert.strictEqual(r.events[0].tokenType, undefined);
+    const t = tokenEventsOf(r);
+    assert.deepStrictEqual(t.map((e) => e.tokenType), ['INPUT', 'OUTPUT', 'CACHE_READ', 'CACHE_WRITE', 'REASONING']);
+    assert.deepStrictEqual(t.map((e) => e.quantity), [176, 172, 1024, 64, 128]);
+    assert.deepStrictEqual(t.map((e) => e.metricName), ['Agent Input Tokens', 'Agent Output Tokens',
+        'Agent Cache Read Tokens', 'Agent Cache Write Tokens', 'Agent Reasoning Tokens']);
+    assert.deepStrictEqual(t.map((e) => e.idempotencyKey), ['rrt-tok:tokens:INPUT', 'rrt-tok:tokens:OUTPUT',
+        'rrt-tok:tokens:CACHE_READ', 'rrt-tok:tokens:CACHE_WRITE', 'rrt-tok:tokens:REASONING']);
+    for (const e of t) {
+        assert.strictEqual(e.productType, 'API');
+        assert.strictEqual(e.customerId, 'cust-1');
+        assert.strictEqual(e.model, 'o4-mini-2025-04-16');
+        assert.strictEqual(e.provider, 'openai');
+        assert.strictEqual(e.executionStatus, 'SUCCESS');
+        assert.strictEqual(e.statusCode, 200);
+        assert.strictEqual(e.endpointPath, '/payments/v1/accounts');
+        assert.strictEqual(e.metadata.unit, 'tokens');
+        assert.strictEqual(e.metadata.productId, 'prod-api');
+    }
+    assert.strictEqual(r.events[0].metadata.unit, undefined, 'the call event is not a token event');
+    assert.strictEqual(r.msg.get('aforo.eventCount'), '6');
+});
+
+test('tokens: a type at 0 or missing adds nothing; model and provider are optional', () => {
+    const r = call(newEnv(), { headers: KEY, upstream: { status: 200, headers: { 'x-aforo-input-tokens': '0', 'x-aforo-output-tokens': '9' } } });
+    const t = tokenEventsOf(r);
+    assert.strictEqual(t.length, 1);
+    assert.strictEqual(t[0].tokenType, 'OUTPUT');
+    assert.strictEqual(t[0].quantity, 9);
+    assert.strictEqual(t[0].model, undefined);
+    assert.strictEqual(t[0].provider, undefined);
+});
+
+test('tokens: all counts 0 or no headers: only the call event', () => {
+    const env = newEnv();
+    assert.strictEqual(call(env, { headers: KEY }).events.length, 1);
+    const zero = { 'x-aforo-input-tokens': '0', 'x-aforo-output-tokens': '0', 'x-aforo-model': 'gpt-4o' };
+    assert.strictEqual(call(env, { headers: KEY, upstream: { status: 200, headers: zero } }).events.length, 1);
+});
+
+test('tokens: a value that is not a non-negative integer reads as 0 (and is logged)', () => {
+    const env = newEnv();
+    for (const bad of ['-5', '12.5', '1e3', 'abc', '+7', '0x10', '']) {
+        const r = call(env, { headers: KEY, upstream: { status: 200, headers: { 'x-aforo-input-tokens': bad, 'x-aforo-output-tokens': '3' } } });
+        const t = tokenEventsOf(r);
+        assert.deepStrictEqual(t.map((e) => e.tokenType), ['OUTPUT'], 'value ' + JSON.stringify(bad));
+        if (bad !== '') assert.ok(r.msg.prints.some((p) => p.includes('x-aforo-input-tokens')), 'logged ' + bad);
+    }
+    const spaced = call(env, { headers: KEY, upstream: { status: 200, headers: { 'x-aforo-input-tokens': ' 42 ' } } });
+    assert.strictEqual(tokenEventsOf(spaced)[0].quantity, 42, 'surrounding spaces are trimmed');
+    const lead = call(env, { headers: KEY, upstream: { status: 200, headers: { 'x-aforo-input-tokens': '007' } } });
+    assert.strictEqual(tokenEventsOf(lead)[0].quantity, 7);
+});
+
+test('tokens: a count the ingestor would refuse drops that token event only; the call is still billed', () => {
+    const r = call(newEnv(), { headers: KEY, upstream: { status: 200, headers: { 'x-aforo-input-tokens': '100000000000000', 'x-aforo-output-tokens': '5' } } });
+    assert.deepStrictEqual(r.events.map((e) => e.tokenType || 'call'), ['call', 'OUTPUT']);
+    assert.ok(/quantity not > 0 or too large/.test(r.msg.get('aforo.skipReason')));
+});
+
+test('tokens: model cut to 128 and provider to 64 characters; control characters percent-encoded', () => {
+    const r = call(newEnv(), { headers: KEY, upstream: { status: 200, headers: {
+        'x-aforo-input-tokens': '1', 'x-aforo-model': 'm'.repeat(200), 'x-aforo-model-provider': 'p\u0001' + 'q'.repeat(100)
+    } } });
+    const e = tokenEventsOf(r)[0];
+    assert.strictEqual(e.model, 'm'.repeat(128));
+    assert.strictEqual(e.provider.length, 64);
+    assert.ok(e.provider.startsWith('p%01q'));
+});
+
+test('tokens: request headers never count (the client cannot bill itself or anyone else)', () => {
+    const r = call(newEnv(), { headers: Object.assign({}, KEY, ALL_TOKENS) });
+    assert.strictEqual(r.events.length, 1);
+});
+
+test('tokens: token_metrics then token_metrics__{p} rename types; unusable entries keep the earlier name', () => {
+    const env = newEnv({ kvm: {
+        token_metrics: JSON.stringify({ INPUT: 'llm.input', output: 'llm.output', CACHE_READ: 'llm.cache_read', BOGUS: 'x' }),
+        'token_metrics__payments-product': JSON.stringify({ OUTPUT: 'pay.output', CACHE_READ: '', REASONING: 'bad\u0007name' })
+    } });
+    const t = tokenEventsOf(call(env, { headers: KEY, upstream: { status: 200, headers: ALL_TOKENS } }));
+    assert.deepStrictEqual(t.map((e) => e.metricName), ['llm.input', 'pay.output', 'llm.cache_read',
+        'Agent Cache Write Tokens', 'Agent Reasoning Tokens']);
+});
+
+test('tokens: token_metrics that is not a JSON object is ignored, with a log line', () => {
+    const env = newEnv({ kvm: { token_metrics: '["INPUT"]', 'token_metrics__payments-product': 'not json' } });
+    const r = call(env, { headers: KEY, upstream: { status: 200, headers: { 'x-aforo-input-tokens': '2' } } });
+    assert.strictEqual(tokenEventsOf(r)[0].metricName, 'Agent Input Tokens');
+    assert.ok(r.msg.prints.some((p) => p.includes('token_metrics is not a JSON object')));
+    assert.ok(r.msg.prints.some((p) => p.includes('token_metrics__{p} is not a JSON object')));
+});
+
+test('tokens: an unbilled call bills no tokens (excluded status, refused, no verified customer)', () => {
+    const env = newEnv();
+    const excluded = call(env, { headers: KEY, upstream: { status: 401, headers: ALL_TOKENS }, errorFlowMetering: true });
+    assert.strictEqual(excluded.ingestCalls.length, 0);
+    const refused = call(newEnv({ quota: () => ({ status: 200, body: '{"success":true,"data":{"decision":"DENY"}}' }) }),
+        { headers: KEY, upstream: { status: 200, headers: ALL_TOKENS } });
+    assert.strictEqual(refused.ingestCalls.length, 0);
+    const anonymous = call(env, { headers: { 'x-api-key': 'sk_live_noattr' }, upstream: { status: 200, headers: ALL_TOKENS } });
+    assert.strictEqual(anonymous.ingestCalls.length, 0);
+});
+
+test('tokens: an upstream 5xx metered from a DefaultFaultRule carries its tokens as ERROR', () => {
+    const r = call(newEnv(), { headers: KEY, upstream: { status: 500, headers: { 'x-aforo-input-tokens': '30' } }, errorFlowMetering: true });
+    const t = tokenEventsOf(r);
+    assert.strictEqual(t.length, 1);
+    assert.strictEqual(t[0].executionStatus, 'ERROR');
+    assert.strictEqual(t[0].statusCode, 500);
+});
+
+test('tokens: AGENTIC_API token events share the call trace', () => {
+    const r = call(newEnv(), Object.assign({ messageid: 'rrt-ag', upstream: { status: 200, headers: { 'X-Aforo-Trace-Id': 'goal-7', 'x-aforo-output-tokens': '11' } } }, AGENTIC));
+    const t = tokenEventsOf(r);
+    assert.strictEqual(t.length, 1);
+    assert.strictEqual(t[0].productType, 'AGENTIC_API');
+    assert.strictEqual(t[0].traceId, 'goal-7');
+    assert.strictEqual(t[0].idempotencyKey, 'rrt-ag:tokens:OUTPUT');
+});
+
+test('tokens: AI_AGENT token events bill to the call agent and session', () => {
+    const r = call(newEnv(), Object.assign({ upstream: { status: 200, headers: {
+        'X-Aforo-Agent-Id': 'agent-up', 'X-Aforo-Session-Id': 'sess-9', 'x-aforo-input-tokens': '40', 'x-aforo-output-tokens': '8'
+    } } }, AGENT));
+    const t = tokenEventsOf(r);
+    assert.strictEqual(t.length, 2);
+    for (const e of t) {
+        assert.strictEqual(e.productType, 'AI_AGENT');
+        assert.strictEqual(e.agentId, 'agent-up');
+        assert.strictEqual(e.sessionId, 'sess-9');
+        assert.strictEqual(e.traceId, 'sess-9');
+    }
+});
+
+test('tokens: MCP_SERVER token events take the first tools/call (tool, agent, session), never its run time', () => {
+    const body = JSON.stringify([rpc('tools/call', { name: 'search' }, 1), rpc('tools/call', { name: 'fetch' }, 2)]);
+    const r = call(newEnv(), Object.assign({ body, messageid: 'rrt-mcp', upstream: { status: 200, headers: {
+        'Mcp-Session-Id': 'mcp-s', 'x-aforo-input-tokens': '12'
+    } } }, MCP));
+    assert.deepStrictEqual(r.events.map((e) => e.tokenType || e.toolName), ['search', 'fetch', 'INPUT']);
+    const t = tokenEventsOf(r)[0];
+    assert.strictEqual(t.productType, 'MCP_SERVER');
+    assert.strictEqual(t.toolName, 'search');
+    assert.strictEqual(t.agentId, 'cust-4');
+    assert.strictEqual(t.sessionId, 'mcp-s');
+    assert.strictEqual(t.executionDurationMs, undefined);
+    assert.strictEqual(t.idempotencyKey, 'rrt-mcp:tokens:INPUT');
+});
+
+test('tokens: an MCP request with no tools/call bills no tokens', () => {
+    const r = call(newEnv(), Object.assign({ body: JSON.stringify(rpc('tools/list', {})), upstream: { status: 200, headers: ALL_TOKENS } }, MCP));
+    assert.strictEqual(r.ingestCalls.length, 0);
+});
+
+test('tokens: pubsub carries the token events in the same message as the call', () => {
+    const r = call(newEnv({ kvm: { delivery_mode: 'pubsub', pubsub_topic: TOPIC } }),
+        { headers: KEY, upstream: { status: 200, headers: { 'x-aforo-input-tokens': '5', 'x-aforo-reasoning-tokens': '2' } } });
+    assert.strictEqual(r.publishes.length, 1);
+    assert.deepStrictEqual(r.events.map((e) => e.tokenType || 'call'), ['call', 'INPUT', 'REASONING']);
+});
+
+test('tokens: sync re-sends a transient per-event error on a token event with the same key', () => {
+    let n = 0;
+    const env = newEnv({
+        kvm: { delivery_mode: 'sync' },
+        ingest: (req) => {
+            n++;
+            const events = JSON.parse(req.body).events;
+            if (n === 1) return { status: 202, body: JSON.stringify({ success: true, data: { accepted: events.length - 1, failed: 1, errors: [{ index: 1, message: 'The event could not be stored; retry' }] } }) };
+            return { status: 202, body: JSON.stringify({ success: true, data: { accepted: events.length, failed: 0, errors: [] } }) };
+        }
+    });
+    const r = call(env, { headers: KEY, messageid: 'rrt-ts', upstream: { status: 200, headers: { 'x-aforo-input-tokens': '5' } } });
+    assert.strictEqual(r.ingestCalls.length, 2);
+    const resent = JSON.parse(r.ingestCalls[1].body).events;
+    assert.strictEqual(resent.length, 1);
+    assert.strictEqual(resent[0].idempotencyKey, 'rrt-ts:tokens:INPUT');
+    assert.strictEqual(r.msg.get('aforo.meteringDroppedEvents'), '0');
+});
+
+// ─────────────────────────────────────────────────────────────────────────
 section('Optional Aforo JWT');
 
 const AUD = 'https://api.aforo.ai';
