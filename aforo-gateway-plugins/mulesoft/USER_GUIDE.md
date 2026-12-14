@@ -41,6 +41,7 @@ The policy reads only these. Aforo's deploy sets them per API instance; in API M
 | `agent-id` | the Aforo product id | AI_AGENT: the agent when the upstream sends no `X-Aforo-Agent-Id` and the key is not an agent credential (an agent credential always bills as its own agent). At most 36 characters. |
 | `trace-id-header` | `X-Aforo-Trace-Id` | AGENTIC_API: upstream response header naming the trace. |
 | `status-outcomes` | none | `{"404": "VALIDATION_FAILED"}` (or `404=VALIDATION_FAILED,429=ERROR`): `executionStatus` per HTTP status. |
+| `token-metrics` | the AI Agent token units | JSON object naming the metric of each LLM token type your API reports in `x-aforo-*-tokens` response headers: `{"INPUT": "Agent Input Tokens", "OUTPUT": "...", "CACHE_READ": "...", "CACHE_WRITE": "...", "REASONING": "..."}`. A type left out, or given an unusable name, keeps its default (`Agent Input Tokens`, `Agent Output Tokens`, `Agent Cache Read Tokens`, `Agent Cache Write Tokens`, `Agent Reasoning Tokens`). See the README, [LLM token usage](README.md#llm-token-usage-350). |
 | `exclude-paths` | `/health,/ready,/metrics` | Paths neither metered nor quota-checked (the key is still checked). An entry matches itself and the paths below it, not `/healthcare`. `none` meters every path. |
 | `exclude-status-codes` | `401,403,429` | Statuses that produce no event. `none` meters every status. |
 | `quota-enabled` | `false` | Ask Aforo before your API whether the customer is within quota for the metric the call bills; DENY answers 429. Aforo sets it for products with hard limits. |
@@ -86,7 +87,7 @@ Your API should not receive an `x-api-key` header. The full checklist, including
 - **MCP**: the agent is no longer `params._meta.agent_id` from the body, the session no longer the request's `Mcp-Session-Id`; batches bill every tool call and protocol messages bill nothing.
 - New: 401/403/429/503 answers, the quota pre-flight, key removal, AI_AGENT events, upstream `X-Aforo-*` headers.
 
-Publish 3.0.0 (or later) as a new version of the asset and re-apply it on each API instance; the 2.x configuration is not carried over. JWT validation and compound metering are not part of the MuleSoft integration; see the [README](README.md#not-part-of-this-policy).
+Publish 3.0.0 (or later) as a new version of the asset and re-apply it on each API instance; the 2.x configuration is not carried over. JWT validation and compound metering from the response body are not part of the MuleSoft integration; see the [README](README.md#not-part-of-this-policy).
 
 ## 7. Upgrading from 3.0.0
 
@@ -95,6 +96,11 @@ Publish 3.1.0 as a new version of the asset and update the policy on each API in
 - Delivery waits a random 0–1 s, then 0–2 s, between attempts instead of a fixed 2 s, and waits for the ingestor's `Retry-After` when it is longer (at most 60 s).
 - Events the ingestor marks `"retryable": true` are re-sent; `"retryable": false` events are dropped even if their message says "could not be stored".
 - The log line for lost usage is now `USAGE NOT DELIVERED (<reason>)`.
+
+**From 3.4.0 to 3.5.0:** publish and apply 3.5.0. One optional property is new, `token-metrics`; leaving it empty gives the default metric names. What changes:
+
+- When your API answers with `x-aforo-*-tokens` response headers, each token type above 0 is billed as its own usage event with the call's customer and identity (README, "LLM token usage"). Without those headers nothing changes.
+- Create the token metrics in your Aforo catalog first (`Agent Input Tokens`, ... or the names you set in `token-metrics`): the ingestor refuses an event whose metric it does not know.
 
 **From 3.3.0 to 3.4.0:** publish and apply 3.4.0; properties are unchanged and no new property is needed. What changes:
 

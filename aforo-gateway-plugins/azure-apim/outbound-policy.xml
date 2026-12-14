@@ -1,16 +1,18 @@
 <!--
-  Aforo Metering — Azure APIM Outbound Policy
+  Aforo Metering — Azure APIM Outbound Policy (2.7.0)
 
-  Sends usage events to the Aforo ingestor after every API response.
-  Captures W3C trace context (traceparent, tracestate, x-trace-id, x-request-id).
-  Detects MCP JSON-RPC tools/call requests for MCP Server metering.
+  Sends a usage event to the Aforo ingestor after every API response.
+  Meters the four Aforo product types: API, AGENTIC_API, AI_AGENT and
+  MCP_SERVER. Captures W3C trace context (traceparent, tracestate,
+  x-trace-id, x-request-id) for correlation only.
 
   Prerequisites (Named Values):
     - aforo-endpoint       — Aforo ingestor batch URL (https://api.aforo.ai/v1/ingest/batch)
     - aforo-api-key        — Aforo API key, scope usage:ingest (mark Secret). Sent as
                              X-API-Key; the tenant comes from the key.
     - aforo-mcp-product-id — MCP product ID ("none" when MCP is off)
-    - aforo-mcp-enabled    — "true" to enable MCP detection, otherwise "false"
+    - aforo-mcp-enabled    — "true" to detect MCP tools/call on every API, otherwise
+                             "false" (an MCP_SERVER product detects it either way)
   All four must exist: APIM refuses to save a policy that references a
   missing Named Value. This file references no other Named Value, so an
   install that keeps the defaults needs nothing else. (aforo-tenant-id was
@@ -18,33 +20,64 @@
   existing Named Value of that name is ignored.)
 
   Optional context variables (set them BEFORE the include-fragment, with
-  set-variable in your policy or by including the aforo-context fragment
-  in inbound, which fills them from Named Values):
-    - aforo-customer-id           — the Aforo customer this request is billed to. When the
-                                    variable does not exist, the APIM subscription id
-                                    (context.Subscription.Id) is used. When it exists but is
-                                    empty, or the id is over 64 characters, or there is no
-                                    subscription either: NO event is sent. Never the
-                                    subscription key, never a request header.
+  set-variable in your policy, in a product or API policy, or by including
+  the aforo-context fragment in inbound, which fills some from Named Values):
+    - aforo-customer-id           — the Aforo customer this request is billed to. Order:
+                                    1. this variable, when it exists. Empty, or over 64
+                                       characters: NO event is sent.
+                                    2. the APIM user that owns the subscription, when its
+                                       id is "aforo-" + the customer id (Aforo's key
+                                       provisioning creates users this way; 1 to 64
+                                       characters after the prefix)
+                                    3. the APIM subscription id (context.Subscription.Id)
+                                    4. none: no event
+                                    Never the subscription key, never a request header.
+    - aforo-product-type          — API (default; blank or "none" = API), AGENTIC_API,
+                                    AI_AGENT or MCP_SERVER. Trimmed and upper-cased.
     - aforo-metric-mappings       — "KIND|value|metricName" rules separated by ";" (or a
                                     newline), KIND = EXACT | PREFIX | CONTAINS, matched
                                     against the client-facing path
                                     (context.Request.OriginalUrl.Path). First match wins.
     - aforo-default-metric        — metric for requests no rule matches. Absent, blank or
                                     "none": "METHOD path" (for example "GET /v1/accounts").
-    - aforo-product-type          — productType on every event, trimmed and upper-cased
-                                    (default API; "none" = API).
+    - aforo-agent-id              — AI_AGENT: the agent (at most 36 characters) when the
+                                    upstream sends no agent header. Without it, the APIM
+                                    API id is the agent when it is at most 36 characters.
+    - aforo-agent-id-header       — upstream RESPONSE header naming the agent of an AI_AGENT
+                                    request or MCP tool call (default X-Aforo-Agent-Id;
+                                    "none" = do not read it)
+    - aforo-session-id-header     — upstream RESPONSE header naming the session of an
+                                    AI_AGENT request or MCP tool call (default
+                                    X-Aforo-Session-Id; "none" = do not read it)
+    - aforo-trace-id-header       — upstream RESPONSE header naming the trace (goal) of an
+                                    AGENTIC_API request (default X-Aforo-Trace-Id; "none" =
+                                    do not read it)
     - aforo-mcp-body              — the request body, captured in inbound. APIM may not
                                     expose the request body in outbound unless it was read
                                     with preserveContent in inbound; aforo-context does
                                     that. Without the variable this fragment tries
                                     context.Request.Body itself and meters the call as a
                                     standard API call when it can't read it.
+    - aforo-quantity-header       — upstream RESPONSE header with the quantity of a request
+                                    that is not an MCP tool call (default X-Aforo-Quantity;
+                                    "none" = always 1). Used when it is a positive number
+                                    with at most 14 digits before the point; more than 6
+                                    decimals are cut to 6. Otherwise the quantity is 1. An
+                                    MCP tool call is always 1 (2.7.0, as Kong, MuleSoft,
+                                    Apigee and AWS; until 2.6.0 every event was 1).
     - aforo-status-outcomes       — executionStatus overrides, "404=VALIDATION_FAILED,429=ERROR"
     - aforo-exclude-status-codes  — status codes that are not metered (default "401,403,429")
     - aforo-exclude-paths         — path prefixes that are not metered (default "/health,/ready,/metrics")
   For either exclusion list, a value replaces the default and "none"
   excludes nothing.
+
+  MCP tool outcome (2.7.0, as Kong 2.8.5): an MCP tool reports its own
+  failure inside an HTTP 2xx. For a tools/call answered 2xx with a JSON body
+  (Content-Type contains "json", Content-Length under 1,000,000 when sent),
+  a JSON-RPC "error" makes the event ERROR (code -32001: TIMEOUT) and
+  "result.isError": true makes it ERROR; otherwise the HTTP status decides,
+  as before. A text/event-stream answer is not read, so it still streams,
+  and keeps the HTTP outcome.
 
   Usage (the fragment holds policy statements only; the policy that
   includes it supplies the section):
@@ -54,12 +87,14 @@
     </outbound>
 
   Not metered, in the order the checks run: an excluded status or path
-  (aforo-skip), OPTIONS (CORS preflight), no customer, a configured
-  product type whose required fields a gateway cannot supply (AI_AGENT,
-  MCP_SERVER, GRPC_API, GRAPHQL_API, WEBSOCKET_API, MQTT_BROKER; a
-  detected MCP tool call with an agent id is still sent), a metric name
-  that is empty or longer than 255 characters. Each writes a trace
-  message (source aforo-metering) and sends nothing.
+  (aforo-skip), OPTIONS (CORS preflight), no customer, a request on an
+  MCP_SERVER product that is not a tools/call, a configured GRPC_API,
+  GRAPHQL_API, WEBSOCKET_API or MQTT_BROKER (fields a gateway cannot
+  supply), an agent, session or trace header the upstream sent with an
+  unusable value, an AI_AGENT request with no agent, an MCP tool call
+  whose agent is over 36 characters, a metric name that is empty or
+  longer than 255 characters. Each writes a trace message (source
+  aforo-metering) and sends nothing.
 
   The ingestor checks the metric NAME against your catalog and rejects an
   unknown one for that event. This policy can't know the catalog and
@@ -67,11 +102,40 @@
   event without a trace here. "METHOD path" is only accepted when a
   catalog metric has that exact name; set aforo-default-metric.
 
-  productType: MCP_SERVER for a tools/call that carries both a tool name
-  and params._meta.agent_id (the ingestor requires agentId for that
-  type); a tools/call without an agent id is still sent on the MCP branch
-  with the configured type. AGENTIC_API when a W3C traceparent or
-  x-trace-id is present. Otherwise the configured type.
+  Identity per product type (2.6.0, the same rules as the Kong plugin).
+  The agent, the session and the trace are billing identity: the ingestor
+  keys sessions, session limits, budgets and goal billing by them. So
+  they come from sources the client cannot touch, the upstream's RESPONSE
+  headers, operator settings and APIM itself, never from the request.
+    API          no extra fields.
+    AGENTIC_API  traceId = aforo-trace-id-header from the upstream response,
+                 else APIM's request id (one request, one goal). Only a
+                 product configured as AGENTIC_API sends it; the client's
+                 traceparent no longer turns an API call into AGENTIC_API.
+    AI_AGENT     agentId = aforo-agent-id-header from the upstream response,
+                 else aforo-agent-id, else the APIM API id (at most 36
+                 characters). sessionId = aforo-session-id-header from the
+                 upstream response, else APIM's request id. traceId =
+                 sessionId. A tools/call on an AI_AGENT product stays
+                 AI_AGENT and carries the tool name.
+    MCP_SERVER   a tools/call (on an MCP_SERVER product, or on any product
+                 when aforo-mcp-enabled is "true"). agentId =
+                 aforo-agent-id-header from the upstream response, else the
+                 customer: at a gateway the credential is all that
+                 identifies the caller. params._meta.agent_id in the body is
+                 not read. sessionId = aforo-session-id-header, else the
+                 Mcp-Session-Id the upstream answered with (hashed when it
+                 is over 64 characters or holds a control character), else
+                 none. toolName from the body, at most 64 characters,
+                 "unknown" when absent. On an MCP_SERVER product nothing
+                 but a tools/call is metered (initialize, tools/list and
+                 the like are protocol traffic). The metric: a mapping,
+                 else, on an MCP_SERVER product, aforo-default-metric, else
+                 mcp_server.tool_invocations.
+  An upstream header that is present but unusable (a control character,
+  or longer than 36 / 64 / 128 characters for agent / session / trace)
+  stops the event; it never falls back, which would bill the wrong
+  agent, session or goal.
 
   APIM rules this file is written to (learn.microsoft.com/azure/api-management/policy-fragments):
     - a fragment can't contain a section element (inbound, outbound, ...) or base
@@ -79,28 +143,28 @@
     - upload with format "rawxml": the expressions contain raw quotes, < and ampersands
     - everything from the fragment element on stays under 16 KiB, the
       Consumption tier's policy document limit. That is why the notes
-      are up here and not next to the code. When you paste into the
-      portal, paste from the fragment element on.
+      are up here and not next to the code, and why the code is indented
+      tightly. When you paste into the portal, paste from the fragment
+      element on.
 
   Notes, in the order the code runs
   =================================
 
   ── Idempotency key base (FROZEN — A+ delivery-guarantee prompt 4) ──
-  Computed exactly ONCE per request, before either send, from
+  Computed exactly ONCE per request, before the send, from
   context.RequestId (APIM's per-request GUID — stable and unique
   for the lifetime of the request, including any policy
-  re-evaluation). Both send bodies below reference THIS variable;
-  neither recomputes identity and neither uses the clock
-  (DateTime.UtcNow.Ticks was removed — a per-evaluation clock
-  makes every delivery attempt look like a new event, defeating
-  ingest dedup and double-billing on redelivery).
-  The MCP key appends toolName, which is derived deterministically
-  from the request body — also stable across re-evaluations.
+  re-evaluation). The event body references THIS variable and never
+  recomputes identity or uses the clock (DateTime.UtcNow.Ticks was
+  removed — a per-evaluation clock makes every delivery attempt look
+  like a new event, defeating ingest dedup and double-billing on
+  redelivery). A tool call's key is "mcp:" + the base + ":" + the
+  tool name, which comes deterministically from the request body.
 
   ── Outcome classification (OUTCOME_BASED pricing) ──
   The APIM equivalent of the other plugins' outcomeFromStatus()
   helper: computed ONCE here from the upstream status and read by
-  both send bodies below. OUTCOME_BASED rate plans bill each event
+  the event body. OUTCOME_BASED rate plans bill each event
   at a per-status weight; every other pricing model ignores the
   field. Shared rule — identical in all five gateway plugins
   (README "Execution status mapping"). Default table (policy
@@ -127,7 +191,7 @@
   exclude_status_codes / exclude_paths): an excluded request
   produces NO event and NO outbound call. "aforo-skip" is computed
   ONCE here; the <choose> below sends nothing when it is "true",
-  on the standard, MCP and AGENTIC_API paths alike.
+  whatever the product type.
     aforo-exclude-status-codes — CSV of HTTP codes. Absent or
       blank -> the default 401,403,429. A value replaces the
       default. "none" excludes nothing. Entries that aren't whole
@@ -142,12 +206,13 @@
   Context variables, like aforo-status-outcomes: installs that
   keep the defaults need nothing new.
   Never throws: a variable of any type is read through
-  Convert.ToString, and junk entries are skipped. The expression
-  uses only statements the test harness can run as-is
-  (azure-apim/tests/policy.test.cjs) - keep it that way: var
-  declarations, foreach, if, no casts, no generics, no lambdas.
+  Convert.ToString, and junk entries are skipped. The expressions
+  that decide what is billed use only statements the test harness
+  can run as-is (azure-apim/tests/policy.test.cjs) - keep it that
+  way: var declarations, foreach, if, no casts, no generics, no
+  lambdas.
 
-  Delivery (2.3.0). Both event shapes are built into the context variable
+  Delivery (2.3.0). The event is built into the context variable
   aforo-event-batch (cleared first, so a value set earlier is never sent);
   ONE send-one-way-request after the gate posts it. Two modes, chosen by
   the context variable aforo-delivery-mode:
@@ -164,51 +229,20 @@
   This file references no logger, so it still saves on an instance
   without Event Hub. The frozen key above makes redelivery dedup-safe.
 
-  Excluded requests (aforo-skip = "true") match no branch: nothing
-  is built and nothing is sent.
+  Variables, in the order they are set: aforo-event-customer (see
+  aforo-customer-id), aforo-configured-type (aforo-product-type,
+  normalised), aforo-mcp-call (the tool name of a tools/call, else ""),
+  aforo-event-product-type ("" = not metered), aforo-event-metric,
+  aforo-event-ids ("\n" + agentId + "\n" + sessionId + "\n" + traceId,
+  each possibly empty, or "!" + the reason the event is not sent).
 
-  MCP JSON-RPC tools/call detection: aforo-mcp-call is "" or
-  "<agentId>\n<toolName>", parsed once from the captured body. Both
-  values come from the request body; a newline inside the agent id is
-  removed so it cannot shift the tool name that is billed.
-
-  Standard API metering (with AGENTIC_API detection when a W3C
-  traceparent / x-trace-id header is present, per descriptor
-  eventSchema.inferenceRule = HAS_TRACE)
-
-  Canonical statuses as one delimited string: string.Contains is
-  on every APIM allowed-types list; no array helpers needed.
-
-  Last valid entry for a code wins — same as the AWS, Apigee,
-  MuleSoft and Kong parsers.
-
-  executionStatus: shared outcome table (2xx stays
-  SUCCESS; 504 -> TIMEOUT, etc.). Omitted when "".
-
-  AGENTIC_API classification — per descriptor
-  eventSchema.inferenceRule = HAS_TRACE (agentic_api.json),
-  an event with a resolvable trace id is classified as
-  AGENTIC_API. Preferred source is the W3C traceparent
-  header (parsed for its 32-hex trace_id field); fallback
-  is x-trace-id per descriptor tracing.allowFallback = true
-  (non-OTel callers). MCP still wins because the MCP
-  when-branch above runs first; this otherwise-block
-  is only reached when the request is not MCP-shaped.
-  Malformed traceparent falls through cleanly; never
-  invent a productType from an unparseable header.
-
-  W3C format: version-trace_id-parent_id-flags (hex widths 2-32-16-2).
-  Invalid per spec: version=="ff", trace_id all zeros, parent_id all zeros.
-
-  Non-OTel fallback. Descriptor types trace_id as String,
-  not UUID — no shape check beyond non-empty after trim.
-
-  Top-level productType + traceId per descriptor requiredFields
-  — SchemaBasedEventValidator's P0-6 DTO-first lookup reads
+  One event body for every type (2.6.0; there were two before): the
+  common fields, then toolName, executionDurationMs and the MCP metadata
+  for a tool call or the HTTP metadata otherwise, then agentId, sessionId
+  and traceId when set, then executionStatus when determinable. Top-level
+  productType, agentId, sessionId and traceId per the descriptors'
+  requiredFields: SchemaBasedEventValidator's P0-6 DTO-first lookup reads
   top-level, not metadata.
-
-  executionStatus for OUTCOME_BASED pricing (standard
-  API + AGENTIC_API). Omitted when not determinable.
 -->
 <fragment>
   <set-variable name="aforo-event-batch" value="@(string.Empty)" />
@@ -243,131 +277,163 @@
   }" />
   <set-variable name="aforo-skip" value="@{
     var status = context.Response != null ? context.Response.StatusCode : 0;
-
-    var rawCodes = context.Variables.ContainsKey("aforo-exclude-status-codes")
-      ? Convert.ToString(context.Variables["aforo-exclude-status-codes"]) : "";
-    if (rawCodes == null) { rawCodes = ""; }
-    var codeCount = 0;
-    var codeNone = false;
-    var codeHit = false;
-    foreach (var part in rawCodes.Split(',')) {
-      var entry = part.Trim();
-      if (entry.Length == 0) { continue; }
-      codeCount = codeCount + 1;
-      if (entry.ToLowerInvariant() == "none") { codeNone = true; continue; }
-      if (!System.Text.RegularExpressions.Regex.IsMatch(entry, "^[1-5][0-9][0-9]$")) { continue; }
-      if (entry == status.ToString()) { codeHit = true; }
+    var codes = Convert.ToString(context.Variables.GetValueOrDefault<object>("aforo-exclude-status-codes", ""));
+    var paths = Convert.ToString(context.Variables.GetValueOrDefault<object>("aforo-exclude-paths", ""));
+    codes = codes == null || codes.Replace(",", "").Trim().Length == 0 ? "401,403,429" : codes;
+    paths = paths == null || paths.Replace(",", "").Trim().Length == 0 ? "/health,/ready,/metrics" : paths;
+    foreach (var part in codes.Split(',')) {
+      if (part.Trim() == status.ToString() && System.Text.RegularExpressions.Regex.IsMatch(part.Trim(), "^[1-5][0-9][0-9]$")) { return "true"; }
     }
-    var statusExcluded = codeHit;
-    if (codeCount == 0) { statusExcluded = (status == 401 || status == 403 || status == 429); }
-    if (codeCount == 1 && codeNone) { statusExcluded = false; }
-    if (statusExcluded) { return "true"; }
-
-    var rawPaths = context.Variables.ContainsKey("aforo-exclude-paths")
-      ? Convert.ToString(context.Variables["aforo-exclude-paths"]) : "";
-    if (rawPaths == null) { rawPaths = ""; }
-    var urlPath = context.Request.Url != null ? context.Request.Url.Path : "";
-    var originalPath = context.Request.OriginalUrl != null ? context.Request.OriginalUrl.Path : "";
-    var templatePath = context.Operation != null ? context.Operation.UrlTemplate : "";
-    if (urlPath == null) { urlPath = ""; }
-    if (originalPath == null) { originalPath = ""; }
-    if (templatePath == null) { templatePath = ""; }
-    if (urlPath.Length > 0 && !urlPath.StartsWith("/", StringComparison.Ordinal)) { urlPath = "/" + urlPath; }
-    if (originalPath.Length > 0 && !originalPath.StartsWith("/", StringComparison.Ordinal)) { originalPath = "/" + originalPath; }
-    if (templatePath.Length > 0 && !templatePath.StartsWith("/", StringComparison.Ordinal)) { templatePath = "/" + templatePath; }
-    var pathCount = 0;
-    var pathNone = false;
-    var pathHit = false;
-    foreach (var part in rawPaths.Split(',')) {
-      var entry = part.Trim();
-      if (entry.Length == 0) { continue; }
-      pathCount = pathCount + 1;
-      if (entry.ToLowerInvariant() == "none") { pathNone = true; }
-      if (urlPath.StartsWith(entry, StringComparison.Ordinal)
-        || originalPath.StartsWith(entry, StringComparison.Ordinal)
-        || templatePath.StartsWith(entry, StringComparison.Ordinal)) { pathHit = true; }
+    var seen = "";
+    foreach (var p in ((context.Request.Url != null ? context.Request.Url.Path : "") + "\n" + (context.Request.OriginalUrl != null ? context.Request.OriginalUrl.Path : "") + "\n" + (context.Operation != null ? context.Operation.UrlTemplate : "")).Split('\n')) {
+      if (p.Length > 0) { seen = seen + "\n" + (p.StartsWith("/", StringComparison.Ordinal) ? p : "/" + p); }
     }
-    var pathExcluded = pathHit;
-    if (pathCount == 0) {
-      pathExcluded = false;
-      foreach (var prefix in "/health,/ready,/metrics".Split(',')) {
-        if (urlPath.StartsWith(prefix, StringComparison.Ordinal)
-          || originalPath.StartsWith(prefix, StringComparison.Ordinal)
-          || templatePath.StartsWith(prefix, StringComparison.Ordinal)) { pathExcluded = true; }
-      }
+    foreach (var part in paths.Split(',')) {
+      if (part.Trim().Length > 0 && seen.Contains("\n" + part.Trim())) { return "true"; }
     }
-    if (pathCount == 1 && pathNone) { pathExcluded = false; }
-    return pathExcluded ? "true" : "false";
+    return "false";
   }" />
   <set-variable name="aforo-event-customer" value="@{
-    var c = "";
-    if (context.Variables.ContainsKey("aforo-customer-id")) { c = Convert.ToString(context.Variables["aforo-customer-id"]); }
-    else if (context.Subscription != null) { c = context.Subscription.Id; }
-    if (c == null) { c = ""; }
-    c = c.Trim();
-    return c.Length > 64 ? "" : c;
+  var c = "";
+  var u = context.User != null ? context.User.Id : "";
+  if (u == null) { u = ""; }
+  if (context.Variables.ContainsKey("aforo-customer-id")) { c = Convert.ToString(context.Variables["aforo-customer-id"]); }
+  else if (u.StartsWith("aforo-", StringComparison.Ordinal) && u.Length > 6 && u.Length <= 70) { c = u.Substring(6); }
+  else if (context.Subscription != null) { c = context.Subscription.Id; }
+  if (c == null) { c = ""; }
+  c = c.Trim();
+  return c.Length > 64 ? "" : c;
   }" />
-  <set-variable name="aforo-event-metric" value="@{
-    var path = context.Request.OriginalUrl != null ? context.Request.OriginalUrl.Path : "";
-    var urlPath = context.Request.Url != null ? context.Request.Url.Path : "";
-    if (urlPath == null) { urlPath = ""; }
-    if (path == null || path.Length == 0) { path = urlPath; }
-    var raw = context.Variables.ContainsKey("aforo-metric-mappings")
-      ? Convert.ToString(context.Variables["aforo-metric-mappings"]) : "";
-    if (raw == null) { raw = ""; }
-    var metric = "";
-    foreach (var rule in raw.Split(';', '\n')) {
-      var p = rule.Split('|');
-      if (metric.Length > 0 || p.Length != 3) { continue; }
-      var kind = p[0].Trim().ToUpperInvariant();
-      var value = p[1].Trim();
-      var name = p[2].Trim();
-      if (value.Length == 0 || name.Length == 0) { continue; }
-      if ((kind == "EXACT" && path == value)
-        || (kind == "PREFIX" && path.StartsWith(value, StringComparison.Ordinal))
-        || (kind == "CONTAINS" && path.Contains(value))) { metric = name; }
-    }
-    if (metric.Length == 0) {
-      metric = context.Variables.ContainsKey("aforo-default-metric")
-        ? Convert.ToString(context.Variables["aforo-default-metric"]) : "";
-      if (metric == null) { metric = ""; }
-      metric = metric.Trim();
-      if (metric.ToLowerInvariant() == "none") { metric = ""; }
-    }
-    if (metric.Length == 0) { metric = context.Request.Method + " " + urlPath; }
-    return metric.Length > 255 ? "" : metric;
+  <set-variable name="aforo-configured-type" value="@{
+  var t = context.Variables.ContainsKey("aforo-product-type") ? Convert.ToString(context.Variables["aforo-product-type"]) : "";
+  if (t == null) { t = ""; }
+  t = t.Trim().ToUpperInvariant();
+  return (t.Length == 0 || t == "NONE") ? "API" : t;
   }" />
   <set-variable name="aforo-mcp-call" value="@{
-    if ("{{aforo-mcp-enabled}}" != "true" || context.Request.Method != "POST") { return ""; }
-    try {
-      var raw = "";
-      if (context.Variables.ContainsKey("aforo-mcp-body")) { raw = Convert.ToString(context.Variables["aforo-mcp-body"]); }
-      else if (context.Request.Body != null) { raw = context.Request.Body.As<string>(preserveContent: true); }
-      if (raw == null || !raw.Contains("tools/call")) { return ""; }
-      var body = JObject.Parse(raw);
-      if (Convert.ToString(body["method"]) != "tools/call") { return ""; }
-      var tool = "";
-      var agent = "";
-      var p = body["params"];
-      if (p != null) {
-        tool = Convert.ToString(p["name"]);
-        var meta = p["_meta"];
-        if (meta != null) { agent = Convert.ToString(meta["agent_id"]); }
-      }
-      if (tool == null || tool.Length == 0) { tool = "unknown"; }
-      if (agent == null) { agent = ""; }
-      return agent.Replace("\n", "") + "\n" + tool;
-    } catch { return ""; }
+  if (("{{aforo-mcp-enabled}}" != "true" && Convert.ToString(context.Variables["aforo-configured-type"]) != "MCP_SERVER") || context.Request.Method != "POST") { return ""; }
+  try {
+    var raw = "";
+    if (context.Variables.ContainsKey("aforo-mcp-body")) { raw = Convert.ToString(context.Variables["aforo-mcp-body"]); }
+    else if (context.Request.Body != null) { raw = context.Request.Body.As<string>(preserveContent: true); }
+    if (raw == null || !raw.Contains("tools/call")) { return ""; }
+    var body = JObject.Parse(raw);
+    if (Convert.ToString(body["method"]) != "tools/call") { return ""; }
+    var tool = "";
+    var p = body["params"];
+    if (p != null) { tool = Convert.ToString(p["name"]); }
+    if (tool == null || tool.Length == 0) { tool = "unknown"; }
+    return tool.Length > 64 ? tool.Substring(0, 64) : tool;
+  } catch { return ""; }
   }" />
   <set-variable name="aforo-event-product-type" value="@{
-    var call = Convert.ToString(context.Variables["aforo-mcp-call"]);
-    if (call.IndexOf("\n") > 0 && !call.EndsWith("\nunknown", StringComparison.Ordinal)) { return "MCP_SERVER"; }
-    var t = context.Variables.ContainsKey("aforo-product-type")
-      ? Convert.ToString(context.Variables["aforo-product-type"]) : "";
-    if (t == null) { t = ""; }
-    t = t.Trim().ToUpperInvariant();
-    if (t.Length == 0 || t == "NONE") { t = "API"; }
-    return ",AI_AGENT,MCP_SERVER,GRPC_API,GRAPHQL_API,WEBSOCKET_API,MQTT_BROKER,".Contains("," + t + ",") ? "" : t;
+  var t = Convert.ToString(context.Variables["aforo-configured-type"]);
+  if (Convert.ToString(context.Variables["aforo-mcp-call"]).Length > 0) { return t == "AI_AGENT" ? t : "MCP_SERVER"; }
+  return ",MCP_SERVER,GRPC_API,GRAPHQL_API,WEBSOCKET_API,MQTT_BROKER,".Contains("," + t + ",") ? "" : t;
+  }" />
+  <set-variable name="aforo-event-metric" value="@{
+  var path = context.Request.OriginalUrl != null ? context.Request.OriginalUrl.Path : "";
+  var urlPath = context.Request.Url != null ? context.Request.Url.Path : "";
+  if (urlPath == null) { urlPath = ""; }
+  if (path == null || path.Length == 0) { path = urlPath; }
+  var raw = context.Variables.ContainsKey("aforo-metric-mappings")
+    ? Convert.ToString(context.Variables["aforo-metric-mappings"]) : "";
+  if (raw == null) { raw = ""; }
+  var metric = "";
+  foreach (var rule in raw.Split(';', '\n')) {
+    var p = rule.Split('|');
+    if (metric.Length > 0 || p.Length != 3) { continue; }
+    var kind = p[0].Trim().ToUpperInvariant();
+    var value = p[1].Trim();
+    var name = p[2].Trim();
+    if (value.Length == 0 || name.Length == 0) { continue; }
+    if ((kind == "EXACT" && path == value)
+      || (kind == "PREFIX" && path.StartsWith(value, StringComparison.Ordinal))
+      || (kind == "CONTAINS" && path.Contains(value))) { metric = name; }
+  }
+  var tool = Convert.ToString(context.Variables["aforo-mcp-call"]).Length > 0;
+  if (metric.Length == 0 && (!tool || Convert.ToString(context.Variables["aforo-configured-type"]) == "MCP_SERVER")) {
+    metric = context.Variables.ContainsKey("aforo-default-metric")
+      ? Convert.ToString(context.Variables["aforo-default-metric"]) : "";
+    if (metric == null) { metric = ""; }
+    metric = metric.Trim();
+    if (metric.ToLowerInvariant() == "none") { metric = ""; }
+  }
+  if (metric.Length == 0) { metric = tool ? "mcp_server.tool_invocations" : context.Request.Method + " " + urlPath; }
+  return metric.Length > 255 ? "" : metric;
+  }" />
+  <set-variable name="aforo-event-ids" value="@{
+  var t = Convert.ToString(context.Variables["aforo-event-product-type"]);
+  if (t != "AI_AGENT" && t != "MCP_SERVER" && t != "AGENTIC_API") { return "\n\n\n"; }
+  try {
+    var id = Convert.ToString(context.Variables["aforo-idempotency-key-base"]);
+    var ctl = "[\\u0000-\\u001f\\u007f]";
+    var got = "";
+    foreach (var k in (t == "AGENTIC_API" ? "Trace" : "Agent,Session").Split(',')) {
+      var n = "aforo-" + k.ToLowerInvariant() + "-id-header";
+      var h = context.Variables.ContainsKey(n) ? Convert.ToString(context.Variables[n]) : "";
+      h = (h == null || h.Trim().Length == 0) ? "X-Aforo-" + k + "-Id" : h.Trim();
+      var v = "";
+      if (h.ToLowerInvariant() != "none") { v = context.Response.Headers.GetValueOrDefault(h, ""); }
+      if (v == null) { v = ""; }
+      if (v.Length > (k == "Agent" ? 36 : (k == "Session" ? 64 : 128)) || System.Text.RegularExpressions.Regex.IsMatch(v, ctl)) {
+        return "!the upstream sent " + h + " with an unusable value (a control character, or too long)";
+      }
+      got = got + "\n" + v;
+    }
+    var p = got.Split('\n');
+    if (t == "AGENTIC_API") { return "\n\n\n" + (p[1].Length > 0 ? p[1] : id); }
+    var agent = p[1];
+    var session = p[2];
+    if (t == "AI_AGENT") {
+      if (agent.Length == 0) {
+        agent = context.Variables.ContainsKey("aforo-agent-id") ? Convert.ToString(context.Variables["aforo-agent-id"]) : "";
+        agent = agent == null ? "" : agent.Trim();
+        if (agent.Length > 36 || System.Text.RegularExpressions.Regex.IsMatch(agent, ctl)) { return "!aforo-agent-id is over 36 characters or has a control character"; }
+      }
+      if (agent.Length == 0 && context.Api != null && context.Api.Id != null && context.Api.Id.Length <= 36) { agent = context.Api.Id; }
+      if (agent.Length == 0) { return "!no agent id (set aforo-agent-id: the API id is over 36 characters)"; }
+      if (session.Length == 0) { session = id; }
+      return "\n" + agent + "\n" + session + "\n" + session;
+    }
+    if (agent.Length == 0) { agent = Convert.ToString(context.Variables["aforo-event-customer"]); }
+    if (agent.Length > 36) { return "!the agent id (the customer) is over 36 characters"; }
+    if (session.Length == 0) {
+      session = context.Response.Headers.GetValueOrDefault("Mcp-Session-Id", "");
+      if (session == null) { session = ""; }
+      if (session.Length > 64 || System.Text.RegularExpressions.Regex.IsMatch(session, ctl)) {
+        session = "mcp-" + Convert.ToBase64String(System.Security.Cryptography.SHA256.Create().ComputeHash(System.Text.Encoding.UTF8.GetBytes(session))).Substring(0, 22);
+      }
+    }
+    return "\n" + agent + "\n" + session + "\n";
+  } catch { return "!the agent, session or trace id could not be read"; }
+  }" />
+  <set-variable name="aforo-event-quantity" value="@{
+  if (Convert.ToString(context.Variables["aforo-mcp-call"]).Length > 0) { return "1"; }
+  var h = context.Variables.GetValueOrDefault<string>("aforo-quantity-header", "");
+  h = (h == null || h.Trim().Length == 0) ? "X-Aforo-Quantity" : h.Trim();
+  var v = h.ToLowerInvariant() == "none" ? "" : context.Response.Headers.GetValueOrDefault(h, "");
+  v = v == null ? "" : v.Trim();
+  var d = v.IndexOf(".");
+  if (d > 0 && v.Length > d + 7) { v = v.Substring(0, d + 7); }
+  return System.Text.RegularExpressions.Regex.IsMatch(v, "^[0-9]{1,14}(\\.[0-9]{1,6})?$") && System.Text.RegularExpressions.Regex.IsMatch(v, "[1-9]") ? v : "1";
+  }" />
+  <set-variable name="aforo-tool-status" value="@{
+  var s = context.Response != null ? context.Response.StatusCode : 0;
+  if (Convert.ToString(context.Variables["aforo-mcp-call"]).Length == 0 || s < 200 || s > 299) { return ""; }
+  var ct = context.Response.Headers.GetValueOrDefault("Content-Type", "");
+  var cl = context.Response.Headers.GetValueOrDefault("Content-Length", "");
+  if (ct == null || !ct.ToLowerInvariant().Contains("json") || (cl != null && cl.Length > 6)) { return ""; }
+  try {
+    var o = JObject.Parse(context.Response.Body.As<string>(preserveContent: true));
+    if (o["error"] != null) {
+      var c = "";
+      try { c = Convert.ToString(o["error"]["code"]); } catch { }
+      return c == "-32001" ? "TIMEOUT" : "ERROR";
+    }
+    if (o["result"] != null && Convert.ToString(o["result"]["isError"]).ToLowerInvariant() == "true") { return "ERROR"; }
+  } catch { }
+  return "";
   }" />
   <choose>
     <when condition="@(Convert.ToString(context.Variables["aforo-skip"]) != "true")">
@@ -376,132 +442,72 @@
 <trace source="aforo-metering" severity="verbose"><message>Not metered: OPTIONS preflight</message></trace>
 </when>
 <when condition="@(Convert.ToString(context.Variables["aforo-event-customer"]).Length == 0)">
-<trace source="aforo-metering" severity="information"><message>Not metered: no Aforo customer for this request (no subscription, an empty aforo-customer-id, or an id over 64 characters)</message></trace>
+<trace source="aforo-metering" severity="information"><message>Not metered: no Aforo customer for this request (no Aforo user or subscription, an empty aforo-customer-id, or an id over 64 characters)</message></trace>
 </when>
 <when condition="@(Convert.ToString(context.Variables["aforo-event-product-type"]).Length == 0)">
-<trace source="aforo-metering" severity="information"><message>Not metered: the configured aforo-product-type needs fields this gateway cannot supply</message></trace>
+<trace source="aforo-metering" severity="information"><message>Not metered: an MCP_SERVER product meters tools/call only; GRPC_API, GRAPHQL_API, WEBSOCKET_API and MQTT_BROKER need fields a gateway cannot supply</message></trace>
 </when>
-<when condition="@(Convert.ToString(context.Variables["aforo-mcp-call"]).Length > 0)">
-<set-variable name="aforo-event-batch" value="@{
-  var call = Convert.ToString(context.Variables["aforo-mcp-call"]);
-  var cut = call.IndexOf("\n");
-  var agentId = call.Substring(0, cut);
-  var toolName = call.Substring(cut + 1);
-  var statusCode = context.Response.StatusCode;
-  var latencyMs = (int)context.Elapsed.TotalMilliseconds;
-  var productId = "{{aforo-mcp-product-id}}";
-
-  var evt = new JObject(
-    new JProperty("events", new JArray(
-      new JObject(
-        new JProperty("customerId", Convert.ToString(context.Variables["aforo-event-customer"])),
-        new JProperty("metricName", "mcp_server.tool_invocations"),
-        new JProperty("quantity", 1),
-        new JProperty("idempotencyKey",
-          "mcp:" + context.Variables.GetValueOrDefault("aforo-idempotency-key-base", "") +
-          ":" + toolName),
-        new JProperty("occurredAt", DateTime.UtcNow.ToString("o")),
-        new JProperty("productType", Convert.ToString(context.Variables["aforo-event-product-type"])),
-        new JProperty("toolName", toolName),
-        new JProperty("agentId", agentId),
-        new JProperty("sessionId", context.Request.Headers.GetValueOrDefault("Mcp-Session-Id", "")),
-        new JProperty("executionDurationMs", latencyMs),
-        new JProperty("endpointPath", context.Request.Url.Path),
-        new JProperty("httpMethod", context.Request.Method),
-        new JProperty("statusCode", statusCode),
-        new JProperty("responseTimeMs", latencyMs),
-        new JProperty("trace", new JObject(
-          new JProperty("traceparent", context.Request.Headers.GetValueOrDefault("traceparent", null)),
-          new JProperty("tracestate", context.Request.Headers.GetValueOrDefault("tracestate", null)),
-          new JProperty("xTraceId", context.Request.Headers.GetValueOrDefault("x-trace-id", null)),
-          new JProperty("xRequestId", context.Request.Headers.GetValueOrDefault("x-request-id", null))
-        )),
-        new JProperty("metadata", new JObject(
-          new JProperty("gateway", "azure-apim"),
-          new JProperty("productId", productId == "none" ? "" : productId)
-        ))
-      )
-    ))
-  );
-  var mcpOutcome = (string)context.Variables.GetValueOrDefault("aforo-execution-status", "");
-  if (!String.IsNullOrEmpty(mcpOutcome)) {
-    ((JObject)((JArray)evt["events"])[0]).Add("executionStatus", mcpOutcome);
-  }
-  return evt.ToString();
-}" />
+<when condition="@(Convert.ToString(context.Variables["aforo-event-ids"]).StartsWith("!"))">
+<trace source="aforo-metering" severity="information"><message>@("Not metered: " + Convert.ToString(context.Variables["aforo-event-ids"]).Substring(1))</message></trace>
 </when>
 <when condition="@(Convert.ToString(context.Variables["aforo-event-metric"]).Length == 0)">
-<trace source="aforo-metering" severity="warning"><message>Not metered: the metric name is empty or longer than 255 characters (check aforo-metric-mappings and aforo-default-metric)</message></trace>
+<trace source="aforo-metering" severity="information"><message>Not metered: the metric name is empty or longer than 255 characters (check aforo-metric-mappings and aforo-default-metric)</message></trace>
 </when>
 <otherwise>
 <set-variable name="aforo-event-batch" value="@{
+  var tool = Convert.ToString(context.Variables["aforo-mcp-call"]);
+  var ids = Convert.ToString(context.Variables["aforo-event-ids"]).Split('\n');
+  var key = Convert.ToString(context.Variables["aforo-idempotency-key-base"]);
   var path = context.Request.Url.Path;
   var method = context.Request.Method;
   var statusCode = context.Response.StatusCode;
   var latencyMs = (int)context.Elapsed.TotalMilliseconds;
-  var traceparent = context.Request.Headers.GetValueOrDefault("traceparent", null);
-  var xTraceId = context.Request.Headers.GetValueOrDefault("x-trace-id", null);
-
-  string agenticTraceId = null;
-  if (!String.IsNullOrEmpty(traceparent)) {
-    var parts = traceparent.Split('-');
-    if (parts.Length == 4 &&
-      System.Text.RegularExpressions.Regex.IsMatch(parts[0], "^[0-9a-fA-F]{2}$") &&
-      parts[0].ToLower() != "ff" &&
-      System.Text.RegularExpressions.Regex.IsMatch(parts[1], "^[0-9a-fA-F]{32}$") &&
-      parts[1] != "00000000000000000000000000000000" &&
-      System.Text.RegularExpressions.Regex.IsMatch(parts[2], "^[0-9a-fA-F]{16}$") &&
-      parts[2] != "0000000000000000" &&
-      System.Text.RegularExpressions.Regex.IsMatch(parts[3], "^[0-9a-fA-F]{2}$")) {
-      agenticTraceId = parts[1].ToLower();
-    }
-  }
-  if (agenticTraceId == null && !String.IsNullOrEmpty(xTraceId)) {
-    var trimmed = xTraceId.Trim();
-    if (trimmed.Length > 0) agenticTraceId = trimmed;
-  }
-
-  var eventObj = new JObject(
-    new JProperty("customerId", Convert.ToString(context.Variables["aforo-event-customer"])),
-    new JProperty("metricName", Convert.ToString(context.Variables["aforo-event-metric"])),
-    new JProperty("quantity", 1),
-    new JProperty("idempotencyKey",
-      context.Variables.GetValueOrDefault("aforo-idempotency-key-base", "")),
-    new JProperty("occurredAt", DateTime.UtcNow.ToString("o")),
-    new JProperty("productType", agenticTraceId != null
-      ? "AGENTIC_API" : Convert.ToString(context.Variables["aforo-event-product-type"])),
-    new JProperty("endpointPath", path),
-    new JProperty("httpMethod", method),
-    new JProperty("statusCode", statusCode),
-    new JProperty("responseTimeMs", latencyMs),
-    new JProperty("trace", new JObject(
-      new JProperty("traceparent", traceparent),
-      new JProperty("tracestate", context.Request.Headers.GetValueOrDefault("tracestate", null)),
-      new JProperty("xTraceId", xTraceId),
-      new JProperty("xRequestId", context.Request.Headers.GetValueOrDefault("x-request-id", null))
-    )),
-    new JProperty("metadata", new JObject(
-      new JProperty("gateway", "azure-apim"),
-      new JProperty("method", method),
-      new JProperty("path", path),
-      new JProperty("status", statusCode),
-      new JProperty("latency", latencyMs),
-      new JProperty("subscription", context.Subscription != null ? context.Subscription.Id : ""),
-      new JProperty("operation", context.Operation != null ? context.Operation.Id : "")
-    ))
+  var e = new JObject(
+  new JProperty("customerId", Convert.ToString(context.Variables["aforo-event-customer"])),
+  new JProperty("metricName", Convert.ToString(context.Variables["aforo-event-metric"])),
+  new JProperty("quantity", JToken.Parse(Convert.ToString(context.Variables["aforo-event-quantity"]))),
+  new JProperty("idempotencyKey", tool.Length > 0 ? "mcp:" + key + ":" + tool : key),
+  new JProperty("occurredAt", DateTime.UtcNow.ToString("o")),
+  new JProperty("productType", Convert.ToString(context.Variables["aforo-event-product-type"])),
+  new JProperty("endpointPath", path),
+  new JProperty("httpMethod", method),
+  new JProperty("statusCode", statusCode),
+  new JProperty("responseTimeMs", latencyMs),
+  new JProperty("trace", new JObject(
+    new JProperty("traceparent", context.Request.Headers.GetValueOrDefault("traceparent", (string)null)),
+    new JProperty("tracestate", context.Request.Headers.GetValueOrDefault("tracestate", (string)null)),
+    new JProperty("xTraceId", context.Request.Headers.GetValueOrDefault("x-trace-id", (string)null)),
+    new JProperty("xRequestId", context.Request.Headers.GetValueOrDefault("x-request-id", (string)null))
+  ))
   );
-  if (agenticTraceId != null) {
-    eventObj.Add("traceId", agenticTraceId);
+  if (tool.Length > 0) {
+  var productId = "{{aforo-mcp-product-id}}";
+  e.Add("toolName", tool);
+  e.Add("executionDurationMs", latencyMs);
+  e.Add("metadata", new JObject(
+    new JProperty("gateway", "azure-apim"),
+    new JProperty("productId", productId == "none" ? "" : productId)
+  ));
+  } else {
+  e.Add("metadata", new JObject(
+    new JProperty("gateway", "azure-apim"),
+    new JProperty("method", method),
+    new JProperty("path", path),
+    new JProperty("status", statusCode),
+    new JProperty("latency", latencyMs),
+    new JProperty("subscription", context.Subscription != null ? context.Subscription.Id : ""),
+    new JProperty("operation", context.Operation != null ? context.Operation.Id : "")
+  ));
   }
-  var outcome = (string)context.Variables.GetValueOrDefault("aforo-execution-status", "");
+  if (ids[1].Length > 0) { e.Add("agentId", ids[1]); }
+  if (ids[2].Length > 0) { e.Add("sessionId", ids[2]); }
+  if (ids[3].Length > 0) { e.Add("traceId", ids[3]); }
+  var outcome = Convert.ToString(context.Variables["aforo-tool-status"]);
+  if (outcome.Length == 0) { outcome = (string)context.Variables.GetValueOrDefault("aforo-execution-status", ""); }
   if (!String.IsNullOrEmpty(outcome)) {
-    eventObj.Add("executionStatus", outcome);
+  e.Add("executionStatus", outcome);
   }
-
-  var evt = new JObject(
-    new JProperty("events", new JArray(eventObj))
-  );
-  return evt.ToString();
+  return new JObject(new JProperty("events", new JArray(e))).ToString();
 }" />
 </otherwise>
 </choose>

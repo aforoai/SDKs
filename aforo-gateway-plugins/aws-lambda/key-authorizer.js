@@ -28,12 +28,27 @@
  *
  * A bearer token shaped like a JWT (three base64url parts) is verified
  * locally instead: RS256 only, signature checked against Aforo's JWKS
- * (fetched and cached), exp / nbf / iat, iss == AFORO_JWT_ISSUER and
- * tenant_id == AFORO_TENANT_ID. AFORO_TENANT_ID is required for this path;
- * without it every JWT is refused (401). A JWKS fetch failure fails CLOSED
+ * (fetched and cached), exp / nbf / iat, iss == AFORO_JWT_ISSUER, aud names
+ * one of AFORO_JWT_AUDIENCE (2.8.0) and tenant_id == AFORO_TENANT_ID.
+ * AFORO_TENANT_ID and AFORO_JWT_AUDIENCE are required for this path; without
+ * either every JWT is refused (401). A JWKS fetch failure fails CLOSED
  * (500) and is not cached. Tokens are never logged; verified answers are
  * cached by SHA-256 of the token until min(exp, CACHE_TTL_MS). The
  * sk_live_/sk_test_ path is unchanged (its context gains authType "key").
+ *
+ * Agent client secrets (2.9.0): an AI_AGENT / MCP_SERVER customer may also
+ * send its agent credential's client secret (48 lowercase hex) as the bearer
+ * value, as the MuleSoft policy accepts. It is introspected like a customer
+ * key; Aforo answers with the credential's agentId, which goes into the
+ * context (the agent billed).
+ *
+ * The product (2.9.0, AFORO_PRODUCT_ID): a customer key or client secret is
+ * accepted only when the introspection answer's productIds contain this
+ * API's Aforo product; any other live key gets 403 (PRODUCT_NOT_SUBSCRIBED).
+ * Before, any live key of the tenant opened every API of the tenant, so a
+ * customer who bought one product could call all of them. A JWT is checked
+ * against its product_ids claim when it has one; Aforo's tokens do not carry
+ * it yet, so a JWT without it is still accepted (logged once per container).
  *
  * Env:
  *   AFORO_TENANT_KEY_SECRET_ARN  required for sk_live_/sk_test_ keys. ARN of
@@ -52,6 +67,20 @@
  *                          a JWT whose tenant_id differs is refused.
  *   AFORO_JWKS_URL         default https://org.aforo.ai/.well-known/jwks.json
  *   AFORO_JWT_ISSUER       default https://auth.aforo.ai
+ *   AFORO_JWT_AUDIENCE     required for JWTs (2.8.0). Comma-separated accepted
+ *                          audiences; a JWT's aud (string or array) must name
+ *                          one. Aforo's issuer writes https://api.aforo.ai
+ *                          unless organization-service's
+ *                          AFORO_OAUTH_TOKEN_AUDIENCE says otherwise. Unset →
+ *                          every JWT is refused, unless
+ *                          AFORO_JWT_AUDIENCE_CHECK_DISABLED=true. Customer
+ *                          keys (sk_live_/sk_test_) are not affected.
+ *   AFORO_JWT_AUDIENCE_CHECK_DISABLED  "true" skips the aud check while
+ *                          AFORO_JWT_AUDIENCE is unset (logged once per
+ *                          container). Ignored when it is set.
+ *   AFORO_JWT_AUDIENCE_ALLOW_MISSING   "true" accepts a JWT with no aud claim
+ *                          (rollout only). A JWT whose aud names something
+ *                          else is still refused.
  *   JWKS_CACHE_TTL_MS      default 3600000 (1h). An unknown kid refetches once
  *                          (at most once per 60s).
  *   JWKS_TIMEOUT_MS        default 3000.
@@ -64,6 +93,11 @@
  *                          `scopes`. Missing a scope → Deny (403,
  *                          INSUFFICIENT_SCOPE). Not valid → every call fails
  *                          (500) until it is fixed.
+ *   AFORO_PRODUCT_ID       optional (2.9.0). The Aforo product this API sells.
+ *                          Set: a key or client secret whose productIds do not
+ *                          contain it gets 403, and so does a JWT whose
+ *                          product_ids claim does not. Empty: no product check,
+ *                          as before 2.9.0.
  *   AFORO_POLICY_RESOURCE  "method" (default since 2.7.0): an Allow covers the
  *                          called method ARN only. "stage": the whole stage,
  *                          as before 2.7.0; ignored while AFORO_ROUTE_SCOPES
@@ -106,6 +140,13 @@ const MAX_CACHE_ENTRIES = 10000;
 const TENANT_ID = (process.env.AFORO_TENANT_ID || '').trim();
 const JWKS_URL = process.env.AFORO_JWKS_URL || 'https://org.aforo.ai/.well-known/jwks.json';
 const JWT_ISSUER = process.env.AFORO_JWT_ISSUER || 'https://auth.aforo.ai';
+// Audience (2.8.0, G326). Same names and meaning as authorizer.js and the
+// Kong plugin's jwt_audience / _check_disabled / _allow_missing.
+const JWT_AUDIENCES = String(process.env.AFORO_JWT_AUDIENCE || '')
+    .split(',').map((a) => a.trim()).filter(Boolean);
+const JWT_AUDIENCE_CHECK_DISABLED = envIsTrue(process.env.AFORO_JWT_AUDIENCE_CHECK_DISABLED);
+const JWT_AUDIENCE_ALLOW_MISSING = envIsTrue(process.env.AFORO_JWT_AUDIENCE_ALLOW_MISSING);
+let warnedAudienceDisabled = false;
 const JWKS_CACHE_TTL_MS = positiveInt(process.env.JWKS_CACHE_TTL_MS, 3600000);
 const JWKS_TIMEOUT_MS = positiveInt(process.env.JWKS_TIMEOUT_MS, 3000);
 const JWT_CLOCK_SKEW_S = nonNegativeInt(process.env.JWT_CLOCK_SKEW_SECONDS, 30);
@@ -117,12 +158,23 @@ const MAX_SUBSCRIPTION_IDS_LENGTH = 1000;
 const MAX_CONTEXT_ID_LENGTH = 256;
 const MAX_SCOPES_LENGTH = 1000;
 
+// The Aforo product this API sells (2.9.0); empty = no product check.
+const PRODUCT_ID = (process.env.AFORO_PRODUCT_ID || '').trim();
+let warnedJwtWithoutProducts = false;
+
 // The shape pricing-service mints for BEARER customer keys.
 const KEY_PATTERN = /^sk_(live|test)_[0-9a-f]{32}$/;
+// An agent credential's client secret: 24 random bytes, lowercase hex.
+const CLIENT_SECRET_PATTERN = /^[0-9a-f]{48}$/;
 // header.payload.signature, each base64url.
 const JWT_PATTERN = /^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/;
 
 const cache = new Map();
+
+/** Only the exact value "true" (any case, trimmed) switches an opt-in on. */
+function envIsTrue(raw) {
+    return String(raw || '').trim().toLowerCase() === 'true';
+}
 
 function positiveInt(raw, fallback) {
     const n = parseInt(raw, 10);
@@ -145,10 +197,41 @@ function bearerValue(event) {
     return '';
 }
 
-/** The customer key from "Bearer <key>" or a bare key; null if not key-shaped. */
+/**
+ * The customer key or agent client secret from "Bearer <value>" or a bare
+ * value; null if it is shaped like neither.
+ */
 function extractKey(authorizationToken) {
     const raw = String(authorizationToken || '').replace(/^Bearer\s+/i, '').trim();
-    return KEY_PATTERN.test(raw) ? raw : null;
+    return KEY_PATTERN.test(raw) || CLIENT_SECRET_PATTERN.test(raw) ? raw : null;
+}
+
+/** The non-empty string ids of a productIds / product_ids list; null when it is not a list. */
+function productIdsOf(list) {
+    if (!Array.isArray(list)) return null;
+    return list.filter((p) => typeof p === 'string').map((p) => p.trim()).filter(Boolean);
+}
+
+/**
+ * The product check (AFORO_PRODUCT_ID). Returns null when the call may go on,
+ * else the Deny policy (403). productIds null means the credential does not
+ * say: a key answer without productIds (an older Aforo) is refused, a JWT
+ * without product_ids is let through (Aforo's tokens do not carry it yet).
+ */
+function checkProduct(productIds, info, methodArn, authType) {
+    if (!PRODUCT_ID) return null;
+    if (productIds === null && authType === 'jwt') {
+        if (!warnedJwtWithoutProducts) {
+            warnedJwtWithoutProducts = true;
+            console.warn(`${LOG_LABEL}: JWTs carry no product_ids claim, so the product of a token is not checked; `
+                + 'customer keys and client secrets are.');
+        }
+        return null;
+    }
+    if (productIds && productIds.includes(PRODUCT_ID)) return null;
+    console.warn(`${LOG_LABEL}: PRODUCT_NOT_SUBSCRIBED — the ${authType === 'jwt' ? 'token' : 'key'} `
+        + `is not for product '${PRODUCT_ID}' — denying`);
+    return denyPolicy(info.customerId, methodArn, 'PRODUCT_NOT_SUBSCRIBED');
 }
 
 function introspect(key, tenantKey) {
@@ -340,6 +423,30 @@ async function publicKeyFor(kid) {
 }
 
 /** Comma-join whole ids up to max chars. */
+/**
+ * The subscription context of a customer key's introspection answer. A key
+ * can be bound to several active subscriptions; the answer's subscriptionId
+ * is only the first of them, and stamping it on every call billed a call for
+ * one product to another product's subscription (the metering function sends
+ * it top-level, where it outranks the ingestor's own choice). As on the JWT
+ * path, subscriptionId is set only when the key has exactly one; otherwise
+ * the ingestor picks. An answer without subscriptionIds (older Aforo) keeps
+ * its subscriptionId.
+ */
+function keySubscriptions(info) {
+    if (!Array.isArray(info.subscriptionIds)) {
+        const single = claimString(info.subscriptionId);
+        return { subscriptionId: single, subscriptionIds: single };
+    }
+    const ids = info.subscriptionIds
+        .filter((s) => typeof s === 'string' && s.trim())
+        .map((s) => s.trim().slice(0, MAX_CONTEXT_ID_LENGTH));
+    return {
+        subscriptionId: ids.length === 1 ? ids[0] : '',
+        subscriptionIds: joinIds(ids, MAX_SUBSCRIPTION_IDS_LENGTH),
+    };
+}
+
 function joinIds(ids, max) {
     let out = '';
     for (const id of ids) {
@@ -383,6 +490,7 @@ async function verifyJwt(token, nowMs = Date.now()) {
     if (claims.nbf !== undefined && (typeof claims.nbf !== 'number' || now + JWT_CLOCK_SKEW_S < claims.nbf)) return null;
     if (claims.iat !== undefined && (typeof claims.iat !== 'number' || claims.iat > now + JWT_CLOCK_SKEW_S)) return null;
     if (claims.iss !== JWT_ISSUER) return null;
+    if (!audienceAccepted(claims.aud)) return null;
     if (!TENANT_ID || claims.tenant_id !== TENANT_ID) return null;
 
     const customerId = claimString(claims.customer_id) || claimString(claims.sub);
@@ -399,16 +507,43 @@ async function verifyJwt(token, nowMs = Date.now()) {
             subscriptionIds: joinIds(subs, MAX_SUBSCRIPTION_IDS_LENGTH),
             agentId: claimString(claims.agent_id),
             productType: '',
+            productIds: productIdsOf(claims.product_ids),
             scopes: tokenScopes(claims),
         },
         expMs: claims.exp * 1000,
     };
 }
 
+/**
+ * Whether a verified token's aud is acceptable: it names one of
+ * AFORO_JWT_AUDIENCE (a string, or an array holding one). No aud claim passes
+ * only with AFORO_JWT_AUDIENCE_ALLOW_MISSING=true; an aud that names something
+ * else never passes. With no audience configured nothing passes unless
+ * AFORO_JWT_AUDIENCE_CHECK_DISABLED=true (handleJwt refuses before this).
+ */
+function audienceAccepted(aud) {
+    if (JWT_AUDIENCES.length === 0) return JWT_AUDIENCE_CHECK_DISABLED;
+    if (aud === undefined || aud === null) return JWT_AUDIENCE_ALLOW_MISSING;
+    const named = typeof aud === 'string' ? [aud] : (Array.isArray(aud) ? aud : []);
+    return named.some((a) => typeof a === 'string' && JWT_AUDIENCES.includes(a));
+}
+
 async function handleJwt(token, methodArn, routeScopes) {
     if (!TENANT_ID) {
         console.error('AFORO_TENANT_ID is not set; refusing every JWT.');
         throw new Error('Unauthorized');
+    }
+    if (JWT_AUDIENCES.length === 0) {
+        if (!JWT_AUDIENCE_CHECK_DISABLED) {
+            console.error('AFORO_JWT_AUDIENCE is not set; refusing every JWT. Set it to the audience '
+                + 'your issuer writes (Aforo: https://api.aforo.ai), or set '
+                + 'AFORO_JWT_AUDIENCE_CHECK_DISABLED=true to skip the check.');
+            throw new Error('Unauthorized');
+        }
+        if (!warnedAudienceDisabled) {
+            warnedAudienceDisabled = true;
+            console.warn('AFORO_JWT_AUDIENCE_CHECK_DISABLED=true: the aud claim of JWTs is not checked.');
+        }
     }
     const hash = crypto.createHash('sha256').update(token).digest('hex');
     const hit = cache.get(hash);
@@ -429,6 +564,8 @@ async function handleJwt(token, methodArn, routeScopes) {
         if (cache.size >= MAX_CACHE_ENTRIES) cache.clear();
         cache.set(hash, { info, expires: Math.min(verified.expMs, Date.now() + CACHE_TTL_MS) });
     }
+    const wrongProduct = checkProduct(info.productIds, info, methodArn, 'jwt');
+    if (wrongProduct) return wrongProduct;
     const denied = checkRouteScopes(routeScopes, info, methodArn);
     if (denied) return denied;
     const policy = buildPolicy(info, methodArn, policyResourceMode(routeScopes, LOG_LABEL));
@@ -469,9 +606,17 @@ async function handler(event) {
     if (!info || info.active !== true || !info.customerId) {
         throw new Error('Unauthorized');
     }
+    const wrongProduct = checkProduct(productIdsOf(info.productIds), info, methodArn, 'key');
+    if (wrongProduct) return wrongProduct;
     const denied = checkRouteScopes(routeScopes, info, methodArn);
     if (denied) return denied;
-    return buildPolicy(info, methodArn, policyResourceMode(routeScopes, LOG_LABEL));
+    const subs = keySubscriptions(info);
+    const policy = buildPolicy({ ...info, subscriptionId: subs.subscriptionId }, methodArn,
+        policyResourceMode(routeScopes, LOG_LABEL));
+    policy.context.subscriptionIds = subs.subscriptionIds;
+    // An agent credential's client secret: Aforo names its agent (the agent billed).
+    policy.context.agentId = claimString(info.agentId);
+    return policy;
 }
 
 module.exports = {

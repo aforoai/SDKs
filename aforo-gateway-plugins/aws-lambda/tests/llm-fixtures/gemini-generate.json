@@ -1,0 +1,38 @@
+{
+  "candidates": [
+    {
+      "content": {
+        "parts": [
+          {
+            "text": "Bonjour le monde."
+          }
+        ],
+        "role": "model"
+      },
+      "finishReason": "STOP",
+      "index": 0
+    }
+  ],
+  "usageMetadata": {
+    "promptTokenCount": 5000,
+    "candidatesTokenCount": 80,
+    "totalTokenCount": 5220,
+    "cachedContentTokenCount": 4096,
+    "thoughtsTokenCount": 100,
+    "toolUsePromptTokenCount": 40,
+    "promptTokensDetails": [
+      {
+        "modality": "TEXT",
+        "tokenCount": 5000
+      }
+    ],
+    "cacheTokensDetails": [
+      {
+        "modality": "TEXT",
+        "tokenCount": 4096
+      }
+    ]
+  },
+  "modelVersion": "gemini-2.5-flash",
+  "responseId": "gemfixture0006"
+}

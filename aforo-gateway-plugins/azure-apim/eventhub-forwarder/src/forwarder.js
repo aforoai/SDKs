@@ -236,7 +236,7 @@ class Forwarder {
             const res = await this.fetch(url, {
                 method: 'POST',
                 redirect: 'manual',
-                headers: { 'Content-Type': 'application/json', 'X-API-Key': this.cfg.apiKey, 'User-Agent': 'aforo-apim-eventhub-forwarder/2.3.2' },
+                headers: { 'Content-Type': 'application/json', 'X-API-Key': this.cfg.apiKey, 'User-Agent': 'aforo-apim-eventhub-forwarder/2.4.0' },
                 body: body,
                 signal: signal,
             });

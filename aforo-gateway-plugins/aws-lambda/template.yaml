@@ -10,8 +10,9 @@ Description: >
   keys (sk_live_/sk_test_) and Aforo client-credential JWTs; with
   AuthorizerRestApiId the stack also creates its API Gateway authorizer
   (REQUEST, cached per token, method and path, result TTL 60 s or less, 2.7.0).
-  Aforo keys are read from AWS Secrets Manager, never from an environment
-  variable (2.4.0).
+  With PreflightQuotaEnabled=true the proxy answers 429 when the customer's
+  Aforo limit is used up (2.9.0). Aforo keys are read from AWS Secrets
+  Manager, never from an environment variable (2.4.0).
 
 Globals:
   Function:
@@ -20,6 +21,16 @@ Globals:
       - arm64
 
 Parameters:
+  InstanceName:
+    Type: String
+    Description: >-
+      Optional (2.9.0). Empty keeps the fixed names (aforo-metering,
+      aforo-metering-proxy, aforo-key-authorizer, aforo-metering-failures).
+      A value is appended to every name (aforo-metering-<InstanceName>, ...)
+      so several stacks, e.g. one per product type, can run in one account
+      and region. Lower-case letters, digits and hyphens, up to 20.
+    Default: ''
+    AllowedPattern: '^[a-z0-9-]{0,20}$'
   AforoEndpoint:
     Type: String
     Description: Aforo usage ingestor batch endpoint URL
@@ -88,7 +99,11 @@ Parameters:
     AllowedValues: [1, 3, 5, 7, 14, 30, 60, 90, 120, 150, 180, 365, 400, 545, 731, 1096, 1827, 2192, 2557, 2922, 3288, 3653]
   ApiGatewayLogGroupName:
     Type: String
-    Description: CloudWatch log group for API Gateway access logs
+    Description: >-
+      CloudWatch log group of the stage's API Gateway access log, subscribed to
+      aforo-metering. Empty (2.9.0): no access-log subscription, for a stack
+      that meters only through aforo-metering-proxy (AI_AGENT, MCP_SERVER, or
+      any type that needs the Aforo limit's 429).
     Default: /aws/apigateway/aforo-access-logs
   MetricMappings:
     Type: String
@@ -120,9 +135,10 @@ Parameters:
     Description: >-
       Aforo productType sent on every event (API, AGENTIC_API, AI_AGENT, ...).
       The ingestor requires it. MCP tools/call with both toolName and agentId
-      is sent as MCP_SERVER instead; with API, a request carrying a W3C
-      traceparent is sent as AGENTIC_API. Events missing their type's required
-      fields are skipped rather than sent.
+      is sent as MCP_SERVER instead. The type is never inferred from a
+      client's traceparent (2.9.0): use AGENTIC_API for agentic products,
+      whose goal is the upstream's trace header, else each request. Events
+      missing their type's required fields are skipped rather than sent.
     Default: API
   ExcludeStatusCodes:
     Type: String
@@ -166,6 +182,25 @@ Parameters:
       AI_AGENT only. Metric for the per-call token event (input + output
       tokens) when the metering proxy saw token usage. Empty turns it off.
     Default: Tokens Consumed
+  SessionMetric:
+    Type: String
+    Description: >-
+      AI_AGENT only (2.9.0). Metric billed once per conversation (e.g. Agent
+      Sessions): every call also sends a session event whose idempotency key
+      is derived from customer + agent + session, so Aforo keeps the first and
+      drops the rest. Set DefaultMetric to the same name to send no separate
+      per-call event. Empty (default) sends no session event. Never put a
+      session unit on DefaultMetric alone: that bills every call as a session.
+    Default: ''
+  AgentId:
+    Type: String
+    Description: >-
+      AI_AGENT / MCP_SERVER (2.9.0). The agent when the caller's credential
+      names none (a customer key) and the upstream sent no agent header.
+      Empty: the API (its API Gateway id) is the agent, as Kong uses its
+      service id. At most 36 characters. Never taken from the client.
+    Default: ''
+    AllowedPattern: '^.{0,36}$'
 
   # ── aforo-metering-proxy (AI_AGENT / MCP_SERVER) ──
   UpstreamUrl:
@@ -190,6 +225,163 @@ Parameters:
     Description: Forward the client's Authorization header to the upstream.
     Default: 'false'
     AllowedValues: ['true', 'false']
+  UpstreamSessionIdHeader:
+    Type: String
+    Description: >-
+      Upstream RESPONSE header naming the session of an AI_AGENT call (as the
+      Kong plugin's session_id_header). Without it each call is its own
+      session. Empty turns it off. The client's x-session-id is not used.
+    Default: x-aforo-session-id
+  UpstreamTraceIdHeader:
+    Type: String
+    Description: >-
+      Upstream RESPONSE header naming the goal (trace) of an AGENTIC_API call
+      (Kong: trace_id_header). Without it each call is its own goal. Empty
+      turns it off. The client's traceparent is never the goal.
+    Default: x-aforo-trace-id
+  UpstreamAgentIdHeader:
+    Type: String
+    Description: >-
+      Upstream RESPONSE header naming the agent when the caller's credential
+      names none (Kong: agent_id_header). Empty turns it off.
+    Default: x-aforo-agent-id
+  UpstreamQuantityHeader:
+    Type: String
+    Description: >-
+      Upstream RESPONSE header with the units of one call (Kong:
+      quantity_header); for AI_AGENT the tokens when no input/output split is
+      reported. Ignored unless a number above 0. Empty turns it off.
+    Default: x-aforo-quantity
+
+  # ── LLM token usage in aforo-metering-proxy (2.10.0) ──
+  LlmUsageEnabled:
+    Type: String
+    Description: >-
+      Read LLM token usage from the upstream's answers: OpenAI Chat
+      Completions and Responses, Anthropic Messages, Google Gemini, JSON or
+      streamed, plus x-aforo-*-tokens headers. Each answer is billed as one
+      compound event with one measurement per token type (input, output,
+      cache read, cache write, reasoning) in place of the TokenMetric event.
+      A stream without its usage report, or cut by UpstreamTimeoutMs, is
+      estimated and marked tokens_estimated. Needs UpstreamUrl or
+      UpstreamFunction.
+    Default: 'false'
+    AllowedValues: ['true', 'false']
+  LlmUsagePaths:
+    Type: String
+    Description: >-
+      Comma-separated request path prefixes LlmUsageEnabled applies to, e.g.
+      /v1/chat/completions,/v1/messages. Empty: every path of the proxy.
+    Default: ''
+  LlmTrustedResponseIdHosts:
+    Type: String
+    Description: >-
+      Comma-separated extra upstream hosts whose LLM response ids are unique
+      per call, besides the providers' own (api.openai.com,
+      *.openai.azure.com, *.cognitiveservices.azure.com, api.anthropic.com,
+      generativelanguage.googleapis.com, aiplatform.googleapis.com,
+      *-aiplatform.googleapis.com). A host name, or * followed by a suffix
+      (*.example.com); any case. Checked against UpstreamUrl's host. Any
+      other upstream is keyed by the API Gateway request id, because some
+      OpenAI-compatible servers reuse response ids and Aforo would drop a
+      later call as a duplicate. An UpstreamFunction is never trusted.
+    Default: ''
+  LlmTokenMetrics:
+    Type: String
+    Description: >-
+      Metric per token type, "TYPE=Metric name" pairs separated by ";" (types
+      INPUT, OUTPUT, CACHE_READ, CACHE_WRITE, REASONING). A type not named
+      uses its default: Agent Input Tokens, Agent Output Tokens, Agent Cache
+      Read Tokens, Agent Cache Write Tokens, Agent Reasoning Tokens. Each must
+      be a catalog metric.
+    Default: ''
+  LlmProductType:
+    Type: String
+    Description: >-
+      productType on the LLM usage events. Default API (empty means API too):
+      the ingestor needs a product type on every event. Each token
+      measurement is checked against the type's required fields, and token
+      measurements carry no agent or session id, so do not set a type that
+      requires them (AI_AGENT, MCP_SERVER).
+    Default: 'API'
+
+  # ── Aforo limit in aforo-metering-proxy (2.9.0) ──
+  PreflightQuotaEnabled:
+    Type: String
+    Description: >-
+      Before calling the upstream, aforo-metering-proxy asks Aforo
+      (/api/v1/quota/check) whether the customer may make this call and
+      answers 429 when the limit is used up (rate limit, prepaid wallet,
+      quota). Checks the metrics the call will be billed to (DefaultMetric,
+      MetricMappings, MetricNamePattern, McpMetric, TokenMetric, SessionMetric, ProductType).
+      JSON-RPC initialize / tools/list are never refused. Sends the
+      AforoApiKeySecretArn key, which the proxy may then read. Needs
+      UpstreamUrl or UpstreamFunction.
+    Default: 'false'
+    AllowedValues: ['true', 'false']
+  PreflightQuotaUrl:
+    Type: String
+    Description: >-
+      Quota-check endpoint. Empty uses AforoEndpoint's origin +
+      /api/v1/quota/check.
+    Default: ''
+  PreflightQuotaTimeoutMs:
+    Type: Number
+    Description: >-
+      Timeout of the quota check in ms, on the request path (local cache
+      misses only). On timeout PreflightQuotaFailOpen and
+      PreflightQuotaPrepaidFailClosed apply.
+    Default: 1000
+    MinValue: 50
+    MaxValue: 10000
+  PreflightQuotaCacheTtlMs:
+    Type: Number
+    Description: >-
+      How long an ALLOW or WARN is reused per customer and metric, in ms (a
+      DENY is kept until its Retry-After, at most 60 s). 1 asks Aforo on
+      almost every call.
+    Default: 1000
+    MinValue: 1
+    MaxValue: 60000
+  PreflightQuotaBatch:
+    Type: Number
+    Description: >-
+      Calls one check asks Aforo to hold under a hard-limit count. The answer
+      then serves at most the calls Aforo held (heldCalls), so many
+      containers cannot let more calls through than the limit. 1 holds one
+      call per check.
+    Default: 10
+    MinValue: 1
+    MaxValue: 100
+  PreflightQuotaFailOpen:
+    Type: String
+    Description: >-
+      When the quota check cannot answer (error, timeout, non-200, open
+      circuit breaker): let the call through (true) or answer 503 (false).
+    Default: 'true'
+    AllowedValues: ['true', 'false']
+  PreflightQuotaPrepaidFailClosed:
+    Type: String
+    Description: >-
+      When the quota check cannot answer, answer 503 to a customer Aforo last
+      reported as prepaid, even when PreflightQuotaFailOpen is true.
+    Default: 'true'
+    AllowedValues: ['true', 'false']
+  PreflightQuotaBreakerThreshold:
+    Type: Number
+    Description: >-
+      Consecutive quota-check failures after which the proxy stops calling it
+      for PreflightQuotaBreakerCooldownS and applies the fail mode at once
+      (per Lambda container). 0 turns the breaker off.
+    Default: 5
+    MinValue: 0
+    MaxValue: 1000
+  PreflightQuotaBreakerCooldownS:
+    Type: Number
+    Description: Seconds the breaker stays open before one call probes the quota check again.
+    Default: 10
+    MinValue: 1
+    MaxValue: 3600
 
   # ── aforo-key-authorizer ──
   DeployKeyAuthorizer:
@@ -219,6 +411,15 @@ Parameters:
       Authorizer: your Aforo tenant id. Required for client-credential JWTs
       (their tenant_id claim must equal it); empty refuses every JWT.
     Default: ''
+  AforoProductId:
+    Type: String
+    Description: >-
+      Authorizer (2.9.0): the Aforo product this API sells (AFORO_PRODUCT_ID).
+      A customer key or agent client secret that is not for this product gets
+      403, and so does a JWT whose product_ids claim does not name it (a JWT
+      without that claim is still accepted). Empty: any live key of your
+      customers opens this API, as before 2.9.0.
+    Default: ''
   AforoJwksUrl:
     Type: String
     Description: 'Authorizer - JWKS used to verify client-credential JWTs.'
@@ -227,6 +428,31 @@ Parameters:
     Type: String
     Description: 'Authorizer - required iss claim.'
     Default: https://auth.aforo.ai
+  AforoJwtAudience:
+    Type: String
+    Description: >-
+      Authorizer (2.8.0): AFORO_JWT_AUDIENCE, the comma-separated audiences a
+      client-credential JWT's aud claim must name one of. The default is what
+      Aforo's token issuer writes; change it only if your organization-service
+      sets AFORO_OAUTH_TOKEN_AUDIENCE. Empty refuses every JWT unless
+      AforoJwtAudienceCheckDisabled is true. Customer keys are not affected.
+    Default: https://api.aforo.ai
+  AforoJwtAudienceCheckDisabled:
+    Type: String
+    Description: >-
+      Authorizer (2.8.0): "true" skips the aud check while AforoJwtAudience is
+      empty. A JWT minted for another service of the same tenant is then
+      accepted. Ignored when AforoJwtAudience is set.
+    Default: 'false'
+    AllowedValues: ['true', 'false']
+  AforoJwtAudienceAllowMissing:
+    Type: String
+    Description: >-
+      Authorizer (2.8.0): "true" accepts a JWT that has no aud claim at all
+      (rollout only, while tokens minted before the issuer wrote aud expire).
+      A JWT whose aud names something else is still refused.
+    Default: 'false'
+    AllowedValues: ['true', 'false']
   AuthorizerRestApiId:
     Type: String
     Description: >-
@@ -286,6 +512,8 @@ Rules:
           AforoTenantKey to an empty string. See CHANGELOG 2.4.0.
 
 Conditions:
+  HasAccessLogGroup: !Not [!Equals [!Ref ApiGatewayLogGroupName, '']]
+  HasInstanceName: !Not [!Equals [!Ref InstanceName, '']]
   HasUpstreamUrl: !Not [!Equals [!Ref UpstreamUrl, '']]
   HasUpstreamFunction: !Not [!Equals [!Ref UpstreamFunction, '']]
   DeployProxy: !Or [!Condition HasUpstreamUrl, !Condition HasUpstreamFunction]
@@ -296,6 +524,8 @@ Conditions:
   HasSecretsKmsKey: !Not [!Equals [!Ref SecretsKmsKeyArn, '']]
   HasReservedConcurrency: !Not [!Equals [!Ref ReservedConcurrency, '0']]
   HasFailureAlarmTopic: !Not [!Equals [!Ref FailureAlarmTopicArn, '']]
+  ProxyPreflight: !And [!Condition DeployProxy, !Equals [!Ref PreflightQuotaEnabled, 'true']]
+  ProxyPreflightKms: !And [!Condition ProxyPreflight, !Condition HasSecretsKmsKey]
 
 Resources:
   # A name of its own, not /aws/lambda/aforo-metering: Lambda created that one
@@ -304,13 +534,13 @@ Resources:
   AforoMeteringLogGroup:
     Type: AWS::Logs::LogGroup
     Properties:
-      LogGroupName: /aforo/lambda/aforo-metering
+      LogGroupName: !If [HasInstanceName, !Sub '/aforo/lambda/aforo-metering-${InstanceName}', /aforo/lambda/aforo-metering]
       RetentionInDays: !Ref LogRetentionDays
 
   AforoMeteringFunction:
     Type: AWS::Serverless::Function
     Properties:
-      FunctionName: aforo-metering
+      FunctionName: !If [HasInstanceName, !Sub 'aforo-metering-${InstanceName}', aforo-metering]
       Handler: index.handler
       Runtime: nodejs24.x
       Timeout: 30
@@ -341,14 +571,19 @@ Resources:
           METRIC_NAME_PATTERN: !Ref MetricNamePattern
           QUANTITY_SOURCE: !Ref QuantitySource
           PRODUCT_TYPE: !Ref ProductType
+          AGENT_ID: !Ref AgentId
           CUSTOMER_ID_SOURCE: !Ref CustomerIdSource
           EXCLUDE_STATUS_CODES: !Ref ExcludeStatusCodes
           STATUS_OUTCOMES: !Ref StatusOutcomes
           AFORO_TENANT_ID: !Ref AforoTenantId
           MCP_METRIC: !Ref McpMetric
           TOKEN_METRIC: !Ref TokenMetric
+          SESSION_METRIC: !Ref SessionMetric
           FLUSH_COUNT: !Ref FlushCount
           INCLUDE_METADATA: 'true'
+          # LLM token usage (2.10.0): compound events from proxy records.
+          LLM_TOKEN_METRICS: !Ref LlmTokenMetrics
+          LLM_PRODUCT_TYPE: !Ref LlmProductType
       # Delivery guarantee: when a batch fails transiently (network, 5xx,
       # 408, 429) after the in-handler retries, the handler THROWS instead
       # of returning 200, so Lambda's async invocation retries redeliver the
@@ -379,7 +614,7 @@ Resources:
   AforoMeteringFailureQueue:
     Type: AWS::SQS::Queue
     Properties:
-      QueueName: aforo-metering-failures
+      QueueName: !If [HasInstanceName, !Sub 'aforo-metering-${InstanceName}-failures', aforo-metering-failures]
       MessageRetentionPeriod: 1209600  # 14 days (maximum)
       Tags:
         - Key: aforo-managed
@@ -394,7 +629,7 @@ Resources:
   AforoMeteringFailureAlarm:
     Type: AWS::CloudWatch::Alarm
     Properties:
-      AlarmName: aforo-metering-failures
+      AlarmName: !If [HasInstanceName, !Sub 'aforo-metering-${InstanceName}-failures', aforo-metering-failures]
       AlarmDescription: >-
         Usage events the aforo-metering function could not deliver after all retries
         are waiting in the aforo-metering-failures SQS queue. Replay them within 14 days
@@ -420,6 +655,7 @@ Resources:
 
   AforoMeteringLogPermission:
     Type: AWS::Lambda::Permission
+    Condition: HasAccessLogGroup
     Properties:
       FunctionName: !GetAtt AforoMeteringFunction.Arn
       Action: lambda:InvokeFunction
@@ -428,10 +664,11 @@ Resources:
 
   AforoMeteringSubscriptionFilter:
     Type: AWS::Logs::SubscriptionFilter
+    Condition: HasAccessLogGroup
     DependsOn: AforoMeteringLogPermission
     Properties:
       LogGroupName: !Ref ApiGatewayLogGroupName
-      FilterName: aforo-metering-filter
+      FilterName: !If [HasInstanceName, !Sub 'aforo-metering-${InstanceName}-filter', aforo-metering-filter]
       FilterPattern: !Ref AccessLogFilterPattern
       DestinationArn: !GetAtt AforoMeteringFunction.Arn
 
@@ -444,7 +681,7 @@ Resources:
     Type: AWS::Logs::LogGroup
     Condition: DeployProxy
     Properties:
-      LogGroupName: /aws/lambda/aforo-metering-proxy
+      LogGroupName: !If [HasInstanceName, !Sub '/aws/lambda/aforo-metering-proxy-${InstanceName}', /aws/lambda/aforo-metering-proxy]
       RetentionInDays: !Ref LogRetentionDays
 
   AforoMeteringProxyFunction:
@@ -452,7 +689,7 @@ Resources:
     Condition: DeployProxy
     DependsOn: AforoMeteringProxyLogGroup
     Properties:
-      FunctionName: aforo-metering-proxy
+      FunctionName: !If [HasInstanceName, !Sub 'aforo-metering-proxy-${InstanceName}', aforo-metering-proxy]
       Handler: metering-proxy.handler
       Runtime: nodejs24.x
       Timeout: 29
@@ -464,6 +701,37 @@ Resources:
           UPSTREAM_FUNCTION: !Ref UpstreamFunction
           UPSTREAM_TIMEOUT_MS: !Ref UpstreamTimeoutMs
           UPSTREAM_FORWARD_AUTH: !Ref UpstreamForwardAuth
+          UPSTREAM_SESSION_ID_HEADER: !Ref UpstreamSessionIdHeader
+          UPSTREAM_TRACE_ID_HEADER: !Ref UpstreamTraceIdHeader
+          UPSTREAM_AGENT_ID_HEADER: !Ref UpstreamAgentIdHeader
+          UPSTREAM_QUANTITY_HEADER: !Ref UpstreamQuantityHeader
+          # Aforo limit (2.9.0). The metric settings are the metering
+          # function's, so the check asks about the metric the call is billed to.
+          PREFLIGHT_QUOTA_ENABLED: !If [ProxyPreflight, 'true', 'false']
+          PREFLIGHT_QUOTA_URL: !Ref PreflightQuotaUrl
+          PREFLIGHT_QUOTA_TIMEOUT_MS: !Ref PreflightQuotaTimeoutMs
+          PREFLIGHT_QUOTA_CACHE_TTL_MS: !Ref PreflightQuotaCacheTtlMs
+          PREFLIGHT_QUOTA_BATCH: !Ref PreflightQuotaBatch
+          PREFLIGHT_QUOTA_FAIL_OPEN: !Ref PreflightQuotaFailOpen
+          PREFLIGHT_QUOTA_PREPAID_FAIL_CLOSED: !Ref PreflightQuotaPrepaidFailClosed
+          PREFLIGHT_QUOTA_BREAKER_THRESHOLD: !Ref PreflightQuotaBreakerThreshold
+          PREFLIGHT_QUOTA_BREAKER_COOLDOWN_S: !Ref PreflightQuotaBreakerCooldownS
+          AFORO_ENDPOINT: !Ref AforoEndpoint
+          AFORO_API_KEY_SECRET_ARN: !If [ProxyPreflight, !Ref AforoApiKeySecretArn, !Ref AWS::NoValue]
+          METRIC_MAPPINGS: !Ref MetricMappings
+          DEFAULT_METRIC: !Ref DefaultMetric
+          METRIC_NAME_PATTERN: !Ref MetricNamePattern
+          MCP_METRIC: !Ref McpMetric
+          TOKEN_METRIC: !Ref TokenMetric
+          SESSION_METRIC: !Ref SessionMetric
+          PRODUCT_TYPE: !Ref ProductType
+          AGENT_ID: !Ref AgentId
+          # LLM token usage (2.10.0). LLM_TOKEN_METRICS too, so the quota
+          # check asks about the token metrics aforo-metering bills.
+          LLM_USAGE_ENABLED: !Ref LlmUsageEnabled
+          LLM_USAGE_PATHS: !Ref LlmUsagePaths
+          LLM_TRUSTED_RESPONSE_ID_HOSTS: !Ref LlmTrustedResponseIdHosts
+          LLM_TOKEN_METRICS: !Ref LlmTokenMetrics
       Policies:
         - !If
           - HasUpstreamFunction
@@ -473,6 +741,26 @@ Resources:
                 Resource:
                   - !Sub arn:aws:lambda:${AWS::Region}:${AWS::AccountId}:function:${UpstreamFunction}
                   - !Sub arn:aws:lambda:${AWS::Region}:${AWS::AccountId}:function:${UpstreamFunction}:*
+          - !Ref AWS::NoValue
+        # The quota check sends the metering key; only when it is on.
+        - !If
+          - ProxyPreflight
+          - Statement:
+              - Effect: Allow
+                Action:
+                  - secretsmanager:GetSecretValue
+                  - secretsmanager:DescribeSecret
+                Resource: !Ref AforoApiKeySecretArn
+          - !Ref AWS::NoValue
+        - !If
+          - ProxyPreflightKms
+          - Statement:
+              - Effect: Allow
+                Action: kms:Decrypt
+                Resource: !Ref SecretsKmsKeyArn
+                Condition:
+                  StringEquals:
+                    kms:ViaService: !Sub secretsmanager.${AWS::Region}.amazonaws.com
           - !Ref AWS::NoValue
       Tags:
         aforo-managed: 'true'
@@ -504,7 +792,7 @@ Resources:
     DependsOn: AforoMeteringProxyLogPermission
     Properties:
       LogGroupName: !Ref AforoMeteringProxyLogGroup
-      FilterName: aforo-metering-proxy-filter
+      FilterName: !If [HasInstanceName, !Sub 'aforo-metering-proxy-${InstanceName}-filter', aforo-metering-proxy-filter]
       # A term match (not a JSON pattern) so prefixed lines match too.
       FilterPattern: '"aforoUsage"'
       DestinationArn: !GetAtt AforoMeteringFunction.Arn
@@ -514,14 +802,14 @@ Resources:
     Type: AWS::Logs::LogGroup
     Condition: DeployAuthorizer
     Properties:
-      LogGroupName: /aforo/lambda/aforo-key-authorizer
+      LogGroupName: !If [HasInstanceName, !Sub '/aforo/lambda/aforo-key-authorizer-${InstanceName}', /aforo/lambda/aforo-key-authorizer]
       RetentionInDays: !Ref LogRetentionDays
 
   AforoKeyAuthorizerFunction:
     Type: AWS::Serverless::Function
     Condition: DeployAuthorizer
     Properties:
-      FunctionName: aforo-key-authorizer
+      FunctionName: !If [HasInstanceName, !Sub 'aforo-key-authorizer-${InstanceName}', aforo-key-authorizer]
       Handler: key-authorizer.handler
       Runtime: nodejs24.x
       Timeout: 10
@@ -549,8 +837,12 @@ Resources:
         Variables:
           AFORO_TENANT_KEY_SECRET_ARN: !Ref AforoTenantKeySecretArn
           AFORO_TENANT_ID: !Ref AuthorizerTenantId
+          AFORO_PRODUCT_ID: !Ref AforoProductId
           AFORO_JWKS_URL: !Ref AforoJwksUrl
           AFORO_JWT_ISSUER: !Ref AforoJwtIssuer
+          AFORO_JWT_AUDIENCE: !Ref AforoJwtAudience
+          AFORO_JWT_AUDIENCE_CHECK_DISABLED: !Ref AforoJwtAudienceCheckDisabled
+          AFORO_JWT_AUDIENCE_ALLOW_MISSING: !Ref AforoJwtAudienceAllowMissing
           AFORO_POLICY_RESOURCE: !Ref AuthorizerPolicyResource
           AFORO_ROUTE_SCOPES: !Ref AuthorizerRouteScopes
       Tags:
@@ -575,7 +867,7 @@ Resources:
     Type: AWS::ApiGateway::Authorizer
     Condition: CreateApiGatewayAuthorizer
     Properties:
-      Name: aforo-key-authorizer
+      Name: !If [HasInstanceName, !Sub 'aforo-key-authorizer-${InstanceName}', aforo-key-authorizer]
       RestApiId: !Ref AuthorizerRestApiId
       Type: REQUEST
       IdentitySource: method.request.header.Authorization,context.httpMethod,context.path

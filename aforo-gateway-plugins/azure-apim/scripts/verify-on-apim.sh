@@ -7,10 +7,15 @@
 #   b. uploads outbound-policy.xml as fragment "aforo-metering" and a small
 #      settings fragment "aforo-metering-config" (format rawxml, the same
 #      REST calls org-service's one-click deploy makes)
-#   c. creates a throwaway API (or uses API_ID, saving its policy) and
-#      includes both fragments in its outbound section
-#   d. sends nine calls: 200, 401, 404, 429, 500, /health, OPTIONS, one MCP
-#      tools/call, one call with a W3C traceparent
+#   c. creates a throwaway API (or uses API_ID, saving its policy),
+#      includes both fragments in its outbound section and captures a POST
+#      body in its inbound section as aforo-mcp-body (APIM can't read the
+#      body in outbound; org-service's product policy does the same)
+#   d. sends fifteen calls: 200, 401, 404, 429, 500, /health, OPTIONS, an MCP
+#      tools/call, a call with a W3C traceparent, and (2.6.0) two AGENTIC_API,
+#      two AI_AGENT and two MCP_SERVER calls; the test header x-verify-type
+#      picks the product type, and httpbin's /response-headers plays an
+#      upstream that names the agent, session or trace
 #   e. prints what the ingest endpoint should have received
 #   f. removes everything it created and restores the saved policy
 #
@@ -29,7 +34,9 @@
 #   SUBSCRIPTION_ID             default: the az CLI's current subscription
 #   API_ID                      use this existing API instead of creating one.
 #                               Its backend must answer GET /status/{code}
-#                               with that status and POST /anything with 200.
+#                               with that status, GET /response-headers?H=v
+#                               with header H: v, and POST /anything with 200
+#                               (httpbin does all three).
 #   SUBSCRIPTION_KEY            sent as Ocp-Apim-Subscription-Key when set
 #   BACKEND_URL                 backend for the throwaway API
 #                               (default https://httpbin.org)
@@ -54,17 +61,26 @@ need() { command -v "$1" >/dev/null 2>&1 || die "$1 is not installed"; }
 
 # ── Expected events ───────────────────────────────────────────────────
 # call id | should an event arrive | executionStatus | productType | metricName
+#   | agentId | sessionId | traceId
+# For the last three: empty = absent, @rid = the event's own APIM request id
+# (its idempotencyKey), @api = present and at most 36 characters (the API id).
 expected_rows() {
     cat <<'ROWS'
-200|yes|SUCCESS|API|verify_calls
-401|no|||
-404|yes|VALIDATION_FAILED|API|verify_calls
-429|no|||
-500|yes|ERROR|API|verify_errors
-health|no|||
-options|no|||
-mcp|yes|SUCCESS|MCP_SERVER|mcp_server.tool_invocations
-agentic|yes|SUCCESS|AGENTIC_API|verify_calls
+200|yes|SUCCESS|API|verify_calls|||
+401|no||||||
+404|yes|VALIDATION_FAILED|API|verify_calls|||
+429|no||||||
+500|yes|ERROR|API|verify_errors|||
+health|no||||||
+options|no||||||
+mcp|yes|SUCCESS|MCP_SERVER|mcp_server.tool_invocations|verify-customer||
+traceparent|yes|SUCCESS|API|verify_calls|||
+agentic|yes|SUCCESS|AGENTIC_API|verify_calls|||@rid
+agentic-goal|yes|SUCCESS|AGENTIC_API|verify_calls|||verify-goal
+aiagent|yes|SUCCESS|AI_AGENT|verify_calls|verify-agent|verify-session|verify-session
+aiagent-api|yes|SUCCESS|AI_AGENT|verify_calls|@api|@rid|@rid
+mcp-server|yes|SUCCESS|MCP_SERVER|verify_calls|verify-customer||
+mcp-list|no||||||
 ROWS
 }
 
@@ -72,16 +88,24 @@ print_expected() {
     local run="$1"
     echo
     echo "What $INGEST_URL should have received (match on trace.xRequestId):"
-    printf '  %-22s %-7s %-18s %-12s %s\n' "trace.xRequestId" "event?" "executionStatus" "productType" "metricName"
-    expected_rows | while IFS='|' read -r id want status ptype metric; do
-        printf '  %-22s %-7s %-18s %-12s %s\n' "$run-$id" "$want" "${status:--}" "${ptype:--}" "${metric:--}"
+    printf '  %-28s %-7s %-18s %-12s %-28s %s\n' "trace.xRequestId" "event?" "executionStatus" "productType" "metricName" "agentId / sessionId / traceId"
+    expected_rows | while IFS='|' read -r id want status ptype metric agent session trace; do
+        printf '  %-28s %-7s %-18s %-12s %-28s %s\n' "$run-$id" "$want" "${status:--}" "${ptype:--}" "${metric:--}" "${agent:--} / ${session:--} / ${trace:--}"
     done
-    echo "  5 events in total, plus one per warm-up call ($run-warmup, SUCCESS)."
+    echo "  10 events in total, plus one per warm-up call ($run-warmup, SUCCESS)."
     echo "  401 and 429 are absent: excluded status codes (default)."
     echo "  health is absent: excluded path (default /health,/ready,/metrics)."
     echo "  options is absent: OPTIONS is never metered."
+    echo "  mcp-list is absent: an MCP_SERVER product meters tools/call only."
     echo "  500 is verify_errors: the CONTAINS rule in aforo-metric-mappings matched;"
-    echo "  the others carry the default metric verify_calls."
+    echo "  mcp is mcp_server.tool_invocations (a tool call on an API product); the"
+    echo "  others carry the default metric verify_calls (on an MCP_SERVER product the"
+    echo "  default metric is the tool-call metric)."
+    echo "  The MCP agent is the customer, not the _meta.agent_id the body names."
+    echo "  traceparent is API with no traceId: a client's traceparent no longer makes"
+    echo "  AGENTIC_API. agentic's traceId is its APIM request id; agentic-goal's and"
+    echo "  aiagent's ids come from the upstream's X-Aforo-* response headers;"
+    echo "  aiagent-api's agent is the API id (${API_NAME_HINT:-its name}) and its session the request id."
     echo "  Every event: customerId is 'verify-customer' (aforo-customer-id from the"
     echo "  $CONFIG_FRAGMENT fragment; the test API has no subscription)."
     echo "  404 is VALIDATION_FAILED, not the default ERROR: the override set in the"
@@ -103,8 +127,8 @@ check_capture() {
     local events
     events="$(jq -c -s '[.[] | if type == "array" then .[] else . end | (.events // [.])[]]' "$file")" \
         || die "$file is not JSON"
-    while IFS='|' read -r id want status ptype metric; do
-        local rid="$run-$id" n got_status got_type got_metric got_customer
+    while IFS='|' read -r id want status ptype metric agent session trace; do
+        local rid="$run-$id" n got_status got_type got_metric got_customer got_key
         n="$(jq --arg r "$rid" '[.[] | select(.trace.xRequestId == $r)] | length' <<<"$events")"
         if [ "$want" = "no" ]; then
             if [ "$n" -ne 0 ]; then echo "FAIL $rid: expected no event, found $n"; bad=$((bad + 1)); else echo "ok   $rid: no event"; fi
@@ -124,14 +148,23 @@ check_capture() {
             || problems="$problems occurredAt-not-ISO-UTC"
         jq -e --arg r "$rid" '.[] | select(.trace.xRequestId == $r) | (.idempotencyKey | type == "string" and test("[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-"))' <<<"$events" >/dev/null \
             || problems="$problems idempotencyKey-has-no-request-id"
-        if [ "$id" = "mcp" ]; then
-            jq -e --arg r "$rid" '.[] | select(.trace.xRequestId == $r) | (.toolName == "search_docs" and .agentId == "verify-agent" and (.idempotencyKey | startswith("mcp:")) and (.idempotencyKey | endswith(":search_docs")))' <<<"$events" >/dev/null \
+        if [ "$id" = "mcp" ] || [ "$id" = "mcp-server" ]; then
+            jq -e --arg r "$rid" '.[] | select(.trace.xRequestId == $r) | (.toolName == "search_docs" and (.idempotencyKey | startswith("mcp:")) and (.idempotencyKey | endswith(":search_docs")))' <<<"$events" >/dev/null \
                 || problems="$problems mcp-toolName/key"
         fi
-        if [ "$id" = "agentic" ]; then
-            jq -e --arg r "$rid" '.[] | select(.trace.xRequestId == $r) | .traceId == "4bf92f3577b34da6a3ce929d0e0e4736"' <<<"$events" >/dev/null \
-                || problems="$problems traceId"
-        fi
+        # 2.6.0: agentId, sessionId and traceId (see expected_rows).
+        got_key="$(jq -r --arg r "$rid" '.[] | select(.trace.xRequestId == $r) | .idempotencyKey // ""' <<<"$events")"
+        local field want_v got_v
+        for field in agentId sessionId traceId; do
+            case "$field" in agentId) want_v="$agent" ;; sessionId) want_v="$session" ;; *) want_v="$trace" ;; esac
+            got_v="$(jq -r --arg r "$rid" --arg f "$field" '.[] | select(.trace.xRequestId == $r) | .[$f] // ""' <<<"$events")"
+            case "$want_v" in
+                "") [ -z "$got_v" ] || problems="$problems $field=$got_v(want absent)" ;;
+                @rid) [ -n "$got_v" ] && [ "$got_v" = "$got_key" ] || problems="$problems $field=${got_v:-none}(want the request id $got_key)" ;;
+                @api) [ -n "$got_v" ] && [ "${#got_v}" -le 36 ] || problems="$problems $field=${got_v:-none}(want the API id)" ;;
+                *) [ "$got_v" = "$want_v" ] || problems="$problems $field=${got_v:-none}(want $want_v)" ;;
+            esac
+        done
         if [ -n "$problems" ]; then echo "FAIL $rid:$problems"; bad=$((bad + 1)); else echo "ok   $rid: $status ${ptype}"; fi
     done < <(expected_rows)
     if [ "$bad" -eq 0 ]; then echo "PASS: the capture matches."; else echo "FAILED: $bad problem(s)."; return 1; fi
@@ -284,6 +317,7 @@ run() {
     <set-variable name="aforo-customer-id" value="verify-customer" />
     <set-variable name="aforo-default-metric" value="verify_calls" />
     <set-variable name="aforo-metric-mappings" value="CONTAINS|/status/500|verify_errors" />
+    <set-variable name="aforo-product-type" value="@(context.Request.Headers.GetValueOrDefault("x-verify-type", "API"))" />
 </fragment>
 XML
     FRAGMENTS_CREATED="$CONFIG_FRAGMENT $FRAGMENT"
@@ -291,7 +325,12 @@ XML
     put_fragment "$FRAGMENT" "$TMP/metering.xml"
 
     echo "c. Test API"
-    local includes="<include-fragment fragment-id=\"$CONFIG_FRAGMENT\" /><include-fragment fragment-id=\"$FRAGMENT\" />"
+    # The x-aforo-verify response header marks this run's policy. The warm-up below
+    # waits for it: a 200 alone can come before the gateway applies the new policy,
+    # and calls sent in that window are not metered.
+    local includes="<include-fragment fragment-id=\"$CONFIG_FRAGMENT\" /><include-fragment fragment-id=\"$FRAGMENT\" /><set-header name=\"x-aforo-verify\" exists-action=\"override\"><value>$RUN</value></set-header>"
+    # No "&" in here: awk's sub() below would read it as the matched text.
+    local capture="<choose><when condition=\"@(context.Request.Method == \"POST\")\"><set-variable name=\"aforo-mcp-body\" value=\"@(context.Request.Body != null ? context.Request.Body.As<string>(preserveContent: true) : \"\")\" /></when></choose>"
     local api_path
     if [ -n "${API_ID:-}" ]; then
         API="$API_ID"
@@ -303,13 +342,17 @@ XML
             jq '{properties: {format: "rawxml", value: .properties.value}}' "$TMP/api-policy-get.json" >"$TMP/api-policy-before.json"
             jq -r '.properties.value' "$TMP/api-policy-get.json" >"$TMP/api-policy.xml"
             grep -q '</outbound>' "$TMP/api-policy.xml" || die "the policy of API $API has no </outbound>"
-            # Insert before the LAST </outbound>.
-            awk -v inc="$includes" '{ lines[NR] = $0 } /<\/outbound>/ { last = NR }
-                END { for (i = 1; i <= NR; i++) { if (i == last) sub(/<\/outbound>/, inc "</outbound>", lines[i]); print lines[i] } }' \
+            grep -q '</inbound>' "$TMP/api-policy.xml" || die "the policy of API $API has no </inbound>"
+            # Insert before the LAST </inbound> and the LAST </outbound>.
+            awk -v cap="$capture" -v inc="$includes" '{ lines[NR] = $0 } /<\/inbound>/ { lin = NR } /<\/outbound>/ { last = NR }
+                END { for (i = 1; i <= NR; i++) {
+                    if (i == lin) sub(/<\/inbound>/, cap "</inbound>", lines[i])
+                    if (i == last) sub(/<\/outbound>/, inc "</outbound>", lines[i])
+                    print lines[i] } }' \
                 "$TMP/api-policy.xml" >"$TMP/api-policy-new.xml"
         else
             : >"$TMP/api-policy-before.json"
-            echo "<policies><inbound><base /></inbound><backend><base /></backend><outbound><base />$includes</outbound><on-error><base /></on-error></policies>" >"$TMP/api-policy-new.xml"
+            echo "<policies><inbound><base />$capture</inbound><backend><base /></backend><outbound><base />$includes</outbound><on-error><base /></on-error></policies>" >"$TMP/api-policy-new.xml"
         fi
         echo "  using API $API (its policy is saved and restored)"
     else
@@ -325,13 +368,13 @@ XML
             azrest PUT "/apis/$API/operations/any-$(echo "$m" | tr '[:upper:]' '[:lower:]')" "$TMP/op-$m.json" >/dev/null
         done
         : >"$TMP/api-policy-before.json"
-        echo "<policies><inbound><base /></inbound><backend><base /></backend><outbound><base />$includes</outbound><on-error><base /></on-error></policies>" >"$TMP/api-policy-new.xml"
+        echo "<policies><inbound><base />$capture</inbound><backend><base /></backend><outbound><base />$includes</outbound><on-error><base /></on-error></policies>" >"$TMP/api-policy-new.xml"
         echo "  created API $API -> $BACKEND_URL"
     fi
     jq -n --rawfile v "$TMP/api-policy-new.xml" '{properties: {format: "rawxml", value: $v}}' >"$TMP/api-policy-new.json"
     API_POLICY_TOUCHED=1
     azrest PUT "/apis/$API/policies/policy" "$TMP/api-policy-new.json" "*" >/dev/null
-    echo "  APIM accepted the policy: both fragments are included in the outbound section"
+    echo "  APIM accepted the policy: body capture in inbound, both fragments in outbound"
 
     if [ "${DRY_RUN:-}" = "1" ]; then
         echo "d. (DRY_RUN) no test calls sent"
@@ -351,14 +394,23 @@ XML
         printf '  %-8s %-5s %-16s -> %s\n' "$id" "$method" "$p" "$code"
         LAST_CODE="$code"
     }
-    # The gateway takes a little while to pick up a new API and policy.
-    local i
-    for i in $(seq 1 30); do
-        call warmup GET /status/200
-        [ "$LAST_CODE" = "200" ] && break
+    # The gateway takes a while to pick up a new API and, separately, its policy. A
+    # 200 can arrive before the policy is applied, and the calls sent in that window
+    # are not metered (2026-12-08 live run: the first 3 to 5 events were missing).
+    # So wait for a 200 that carries this run's x-aforo-verify header.
+    local i headers marked=""
+    for i in $(seq 1 60); do
+        headers="$(curl -sS -D - -o /dev/null --max-time 40 "$base_url/status/200" \
+            -H "x-request-id: $RUN-warmup" ${key_header[@]+"${key_header[@]}"} || true)"
+        LAST_CODE="$(awk 'NR == 1 { print $2 }' <<<"$headers")"
+        if [ "$LAST_CODE" = "200" ] && grep -qi "^x-aforo-verify: $RUN" <<<"$headers"; then
+            marked=1
+        fi
+        printf '  %-8s %-5s %-16s -> %s%s\n' warmup GET /status/200 "${LAST_CODE:-000}" "${marked:+ (policy applied)}"
+        [ -n "$marked" ] && break
         sleep 5
     done
-    [ "$LAST_CODE" = "200" ] || die "GET $base_url/status/200 never returned 200 (last: $LAST_CODE)"
+    [ -n "$marked" ] || die "the gateway never applied this run's policy (GET $base_url/status/200, last: ${LAST_CODE:-000})"
     call 200 GET /status/200
     call 401 GET /status/401
     call 404 GET /status/404
@@ -366,11 +418,23 @@ XML
     call 500 GET /status/500
     call health GET /health
     call options OPTIONS /status/200
-    call mcp POST /anything -H "Content-Type: application/json" \
-        -d '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"search_docs","arguments":{"q":"x"},"_meta":{"agent_id":"verify-agent"}}}'
-    call agentic GET /status/200 -H "traceparent: 00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+    local tool_call='{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"search_docs","arguments":{"q":"x"},"_meta":{"agent_id":"verify-agent"}}}'
+    call mcp POST /anything -H "Content-Type: application/json" -d "$tool_call"
+    call traceparent GET /status/200 -H "traceparent: 00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+    # 2.6.0: x-verify-type sets aforo-product-type (test only: a real install sets
+    # it per product); /response-headers?H=v answers with header H: v, standing in
+    # for an upstream that names the trace, the agent or the session.
+    call agentic GET /status/200 -H "x-verify-type: AGENTIC_API" \
+        -H "traceparent: 00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+    call agentic-goal GET "/response-headers?X-Aforo-Trace-Id=verify-goal" -H "x-verify-type: AGENTIC_API"
+    call aiagent GET "/response-headers?X-Aforo-Agent-Id=verify-agent&X-Aforo-Session-Id=verify-session" -H "x-verify-type: AI_AGENT"
+    call aiagent-api GET /status/200 -H "x-verify-type: AI_AGENT"
+    call mcp-server POST /anything -H "x-verify-type: MCP_SERVER" -H "Content-Type: application/json" -d "$tool_call"
+    call mcp-list POST /anything -H "x-verify-type: MCP_SERVER" -H "Content-Type: application/json" \
+        -d '{"jsonrpc":"2.0","id":2,"method":"tools/list"}'
 
     echo "e. Expected"
+    API_NAME_HINT="$API"
     print_expected "$RUN"
     echo "Waiting 20s so the last one-way sends leave before cleanup..."
     sleep 20

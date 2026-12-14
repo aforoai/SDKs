@@ -24,7 +24,8 @@
       aforo-compound-extraction-paths  which numbers to read. Either a JSON
                                        object mapping JSONPath to metric name,
                                        or "jsonPath=metricName" pairs separated
-                                       by ";", for example
+                                       by ";" (the dimension paths take the
+                                       same two formats), for example
                                        $.usage.prompt_tokens=input-tokens;$.usage.completion_tokens=output-tokens
       aforo-compound-dimension-paths   optional, same two formats, JSONPath to
                                        dimension key; "none" or absent = no dimension
@@ -35,6 +36,8 @@
                                        exist; aforo-metering needs it too).
                                        Sent as X-API-Key.
       aforo-customer-id                the Aforo customer. Absent: the APIM
+                                       user when its id is "aforo-" + the
+                                       customer id (2.6.0), else the APIM
                                        subscription id. Empty, over 64
                                        characters, or no subscription: nothing
                                        is sent. Never the subscription key.
@@ -71,12 +74,71 @@
     Delivery (2.3.0). With aforo-delivery-mode "eventhub" the event is left
     in the context variable aforo-compound-event and written to Event Hub by
     aforo-metering-eventhub, included after this fragment. Otherwise it is
-    sent directly, as before.
+    sent directly, as before. aforo-compound-deliverable: in eventhub mode the
+    forwarder posts, so only direct mode needs aforo-ingestor-url.
+
+    LLM token usage (2.8.0). With aforo-compound-llm "true" (and
+    aforo-compound-enabled "true"), a 2xx JSON answer from OpenAI Chat
+    Completions or Responses, Anthropic Messages or Google Gemini
+    generateContent (also Gemini's JSON-array stream) becomes one compound
+    event with one measurement per token type above zero, in the order INPUT,
+    OUTPUT, CACHE_READ, CACHE_WRITE, REASONING, each with unit "tokens" and
+    its tokenType. Counts are disjoint (aforo-metering-sdks
+    contract/LLM-USAGE-SPEC.md section 2): OpenAI cached and cache-write
+    tokens are taken out of the prompt / input count, reasoning out of the
+    completion / output count; Anthropic thinking_tokens out of output_tokens;
+    Gemini cachedContentTokenCount out of promptTokenCount, tool-use prompt
+    tokens added. A missing or non-numeric count reads 0; a fraction is
+    rounded down; a subtraction below zero gives 0. For such an answer the
+    built-in mapping replaces aforo-compound-extraction-paths; any other
+    answer still uses the paths.
+      aforo-compound-llm               "true" turns it on (default off)
+      aforo-compound-llm-metrics       optional "TYPE=Metric name" pairs
+                                       separated by ";". Defaults: Agent Input
+                                       Tokens, Agent Output Tokens, Agent Cache
+                                       Read Tokens, Agent Cache Write Tokens,
+                                       Agent Reasoning Tokens.
+      aforo-compound-llm-product-type  productType (default API; the ingestor needs one)
+                                       (do not use AI_AGENT or MCP_SERVER: token
+                                       measurements carry no agent or session)
+      aforo-compound-llm-trusted-hosts optional, comma-separated backend hosts
+                                       whose response ids are unique per call,
+                                       besides the providers' own (see
+                                       correlationId below). A host name, or *
+                                       followed by a suffix (*.example.com);
+                                       any case.
+    Only an answer carrying its provider's markers is read (spec section 3):
+    object chat.completion; object response; type message with role
+    assistant; Gemini usageMetadata. Anything else is not an LLM answer and
+    falls back to aforo-compound-extraction-paths. A Responses answer whose
+    status is queued or in_progress (background mode, billed when it
+    completes) sends no token event either.
+    The event carries model (cut to 128 characters), provider (the upstream's
+    x-aforo-model-provider header, else openai / anthropic / google; 64
+    characters) and metadata llm_api, response_id, stream, service_tier only.
+    correlationId: the version 5 UUID of "<provider>:<response id>" in
+    namespace c8a3a2f4-4b8e-5d39-9a6b-0f6a3c1e7d52, with the API's provider
+    (not the header's), so an SDK wrapper metering the same answer produces
+    the same id and the ingestor keeps one, but only when the backend host
+    (context.Request.Url.Host) is a provider's own: api.openai.com,
+    *.openai.azure.com, *.cognitiveservices.azure.com, api.anthropic.com,
+    generativelanguage.googleapis.com, aiplatform.googleapis.com,
+    *-aiplatform.googleapis.com, or one in aforo-compound-llm-trusted-hosts.
+    Some OpenAI-compatible servers reuse response ids (old Ollama sent
+    chatcmpl-0 to chatcmpl-998), and keyed by such an id the ingestor would
+    drop a later call as a duplicate. Gemini's array: the last usageMetadata
+    and the first responseId. Any other backend, or no response id:
+    context.RequestId (Rule 21); response_id is still sent. Streamed answers (text/event-stream) are still not read; meter
+    them with the AWS proxy, the Kong plugin or an SDK wrapper. Nothing is
+    estimated here, and prompt or completion text is never sent.
 -->
 <fragment>
     <set-variable name="aforo-compound-customer" value="@{
         var c = "";
+        var u = context.User != null ? context.User.Id : "";
+        if (u == null) { u = ""; }
         if (context.Variables.ContainsKey("aforo-customer-id")) { c = Convert.ToString(context.Variables["aforo-customer-id"]); }
+        else if (u.StartsWith("aforo-", StringComparison.Ordinal) && u.Length > 6 && u.Length <= 70) { c = u.Substring(6); }
         else if (context.Subscription != null) { c = context.Subscription.Id; }
         if (c == null) { c = ""; }
         c = c.Trim();
@@ -104,13 +166,94 @@
         if (encoding.ToLowerInvariant().Contains("chunked") && !type.Contains("json")) { return "chunked"; }
         return "";
     }" />
-    <!-- Somewhere to deliver to: in eventhub mode the forwarder posts, so only
-         direct mode needs aforo-ingestor-url. -->
     <set-variable name="aforo-compound-deliverable" value="@{
         var mode = Convert.ToString(context.Variables.GetValueOrDefault("aforo-delivery-mode", ""));
         if (mode != null && mode.Trim().ToLowerInvariant() == "eventhub") { return "true"; }
         var url = Convert.ToString(context.Variables.GetValueOrDefault("aforo-ingestor-url", ""));
         return (url != null && url.Trim().Length > 0) ? "true" : "false";
+    }" />
+    <set-variable name="aforo-compound-llm-event" value="@{
+        var g = context.Variables;
+        if (g.GetValueOrDefault<string>("aforo-compound-llm", "false") != "true" || g.GetValueOrDefault<string>("aforo-compound-enabled", "false") != "true"
+            || Convert.ToString(g["aforo-compound-streaming"]).Length > 0 || context.Request.Method == "OPTIONS" || Convert.ToString(g["aforo-compound-customer"]).Length == 0
+            || g.GetValueOrDefault<string>("aforo-compound-deliverable", "") != "true" || context.Response.StatusCode < 200 || context.Response.StatusCode > 299) { return ""; }
+        try {
+            var t = JToken.Parse(context.Response.Body.As<string>(preserveContent: true));
+            var b = t; var f = t; var st = false;
+            if (t.Type == JTokenType.Array) {
+                st = true; f = t.First; b = null;
+                foreach (var c in t.Children()) { if (c.Type == JTokenType.Object && c.SelectToken("usageMetadata") != null) { b = c; } }
+                if (b == null) { return ""; }
+            }
+            var o = Convert.ToString(b.SelectToken("object")); var u = b.SelectToken("usage");
+            var api = ""; var p = "openai"; var k = ""; var s = "11";
+            if (b.SelectToken("usageMetadata") != null) {
+                api = "gemini.generateContent"; p = "google"; s = "10"; u = b.SelectToken("usageMetadata");
+                k = "promptTokenCount,cachedContentTokenCount,-,candidatesTokenCount,thoughtsTokenCount,toolUsePromptTokenCount";
+            } else if (Convert.ToString(b.SelectToken("type")) == "message" && Convert.ToString(b.SelectToken("role")) == "assistant") {
+                api = "anthropic.messages"; p = "anthropic"; s = "01";
+                k = "input_tokens,cache_read_input_tokens,cache_creation_input_tokens,output_tokens,output_tokens_details.thinking_tokens,-";
+            } else if (o == "response" && !"|queued|in_progress|".Contains("|" + Convert.ToString(b.SelectToken("status")) + "|")) {
+                api = "openai.responses"; k = "input";
+            } else if (o == "chat.completion") {
+                api = "openai.chat.completions"; k = "prompt";
+            }
+            if (api.Length == 0 || u == null) { return ""; }
+            if (p == "openai") { k = "I_tokens,I_tokens_details.cached_tokens,I_tokens_details.cache_write_tokens,O_tokens,O_tokens_details.reasoning_tokens,-".Replace("O", k == "input" ? "output" : "completion").Replace("I", k); }
+            var n = "";
+            foreach (var key in k.Split(',')) {
+                var x = key == "-" ? null : u.SelectToken(key);
+                var m = System.Text.RegularExpressions.Regex.Match(x == null ? "" : x.ToString(Newtonsoft.Json.Formatting.None), "^\"?([0-9]{1,15})(\\.[0-9]*)?\"?$");
+                n = n + (m.Success ? m.Groups[1].Value : "0") + ",";
+            }
+            var v = n.Split(',');
+            var cr = Convert.ToInt64(v[1]); var cw = Convert.ToInt64(v[2]); var r = Convert.ToInt64(v[4]);
+            var inp = s.Substring(0, 1) == "1" ? Convert.ToInt64(v[0]) - cr - cw : Convert.ToInt64(v[0]);
+            if (inp < 0) { inp = 0; } inp = inp + Convert.ToInt64(v[5]);
+            var outp = s.Substring(1, 1) == "1" ? Convert.ToInt64(v[3]) - r : Convert.ToInt64(v[3]); if (outp < 0) { outp = 0; }
+            var ty = "INPUT,OUTPUT,CACHE_READ,CACHE_WRITE,REASONING".Split(',');
+            var nm = "Agent Input Tokens,Agent Output Tokens,Agent Cache Read Tokens,Agent Cache Write Tokens,Agent Reasoning Tokens".Split(',');
+            foreach (var pair in g.GetValueOrDefault<string>("aforo-compound-llm-metrics", "").Split(';')) {
+                var eq = pair.IndexOf("=");
+                for (var j = 0; j < 5; j++) {
+                    if (eq > 0 && pair.Substring(0, eq).Trim().ToUpperInvariant() == ty[j] && pair.Substring(eq + 1).Trim().Length > 0) { nm[j] = pair.Substring(eq + 1).Trim(); }
+                }
+            }
+            var q = (inp + "," + outp + "," + cr + "," + cw + "," + r).Split(',');
+            var ms = JArray.Parse("[]");
+            for (var j = 0; j < 5; j++) {
+                if (q[j] == "0") { continue; }
+                var mj = JObject.Parse("{}"); mj["metricName"] = nm[j]; mj["quantity"] = Convert.ToInt64(q[j]); mj["unit"] = "tokens"; mj["tokenType"] = ty[j]; ms.Add(mj);
+            }
+            if (ms.Count == 0) { return ""; }
+            var gem = api == "gemini.generateContent";
+            var mo = Convert.ToString(b.SelectToken(gem ? "modelVersion" : "model"));
+            var id = Convert.ToString(f.SelectToken(gem ? "responseId" : "id"));
+            var tier = Convert.ToString(b.SelectToken(gem ? "usageMetadata.serviceTier" : (api == "anthropic.messages" ? "usage.service_tier" : "service_tier")));
+            var cid = context.RequestId.ToString(); var bh = context.Request.Url.Host.ToLowerInvariant(); var tr = false;
+            foreach (var hn in ("api.openai.com,*.openai.azure.com,*.cognitiveservices.azure.com,api.anthropic.com,generativelanguage.googleapis.com,aiplatform.googleapis.com,*-aiplatform.googleapis.com," + g.GetValueOrDefault<string>("aforo-compound-llm-trusted-hosts", "")).ToLowerInvariant().Split(',')) { var w = hn.Trim(); if (w == bh || w.Length > 1 && w.StartsWith("*") && bh.Length >= w.Length && bh.EndsWith(w.Substring(1))) { tr = true; } }
+            if (id.Length > 0 && tr) {
+                var h = System.Security.Cryptography.SHA1.Create().ComputeHash(Convert.FromBase64String("yKOi9EuOXTmaaw9qPB59Ug==").Concat(System.Text.Encoding.UTF8.GetBytes(p + ":" + id)).ToArray());
+                var hx = "0123456789abcdef"; cid = "";
+                for (var i = 0; i < 16; i++) {
+                    if (i == 4 || i == 6 || i == 8 || i == 10) { cid = cid + "-"; }
+                    cid = cid + (i == 6 ? "5" : (i == 8 ? "89ab".Substring((h[8] >> 4) & 3, 1) : hx.Substring(h[i] >> 4, 1))) + hx.Substring(h[i] & 15, 1);
+                }
+            }
+            var hp = context.Response.Headers.GetValueOrDefault("x-aforo-model-provider", ""); if (hp != null && hp.Trim().Length > 0) { p = hp.Trim(); }
+            if (mo.Length > 128) { mo = mo.Substring(0, 128); } if (p.Length > 64) { p = p.Substring(0, 64); } if (id.Length > 128) { id = id.Substring(0, 128); }
+            var e = JObject.Parse("{}");
+            e["correlationId"] = cid; e["customerId"] = Convert.ToString(g["aforo-compound-customer"]); e["occurredAt"] = DateTime.UtcNow.ToString("o"); e["provider"] = p;
+            if (mo.Length > 0) { e["model"] = mo; }
+            var pt = g.GetValueOrDefault<string>("aforo-compound-llm-product-type", "").Trim().ToUpperInvariant();
+            if (pt.Length == 0 || pt == "NONE") { pt = "API"; }
+            e["productType"] = pt;
+            var md = JObject.Parse("{}"); md["llm_api"] = api;
+            if (id.Length > 0) { md["response_id"] = id; }
+            md["stream"] = st; if (tier.Length > 0) { md["service_tier"] = tier; }
+            e["metadata"] = md; e["measurements"] = ms;
+            return e.ToString(Newtonsoft.Json.Formatting.None);
+        } catch (Exception) { return ""; }
     }" />
     <choose>
         <when condition="@(context.Variables.GetValueOrDefault<string>("aforo-compound-enabled", "false") == "true" && Convert.ToString(context.Variables["aforo-compound-streaming"]).Length > 0)">
@@ -120,11 +263,11 @@
         </when>
         <when condition="@(context.Variables.GetValueOrDefault<string>("aforo-compound-enabled", "false") == "true" && Convert.ToString(context.Variables["aforo-compound-streaming"]).Length == 0 && context.Request.Method != "OPTIONS" && Convert.ToString(context.Variables["aforo-compound-customer"]).Length > 0 && context.Variables.GetValueOrDefault<string>("aforo-compound-deliverable", "") == "true")">
             <set-variable name="compoundMeasurements" value="@{
+                if (context.Variables.GetValueOrDefault<string>("aforo-compound-llm-event", "").Length > 0) { return "llm"; }
                 try {
                     var body = context.Response.Body.As<JObject>(preserveContent: true);
                     if (body == null) { return "[]"; }
 
-                    /* Each setting is a JSON object or path=name pairs separated by a semicolon. */
                     var raws = new[] {
                         context.Variables.GetValueOrDefault<string>("aforo-compound-extraction-paths", ""),
                         context.Variables.GetValueOrDefault<string>("aforo-compound-dimension-paths", "")
@@ -171,6 +314,8 @@
             <choose>
                 <when condition="@(context.Variables.GetValueOrDefault<string>("compoundMeasurements", "[]") != "[]")">
                     <set-variable name="aforo-compound-event" value="@{
+                            var llm = context.Variables.GetValueOrDefault<string>("aforo-compound-llm-event", "");
+                            if (llm.Length > 0) { return llm; }
                             var measurements = context.Variables.GetValueOrDefault<string>("compoundMeasurements");
                             var productType = (context.Variables.ContainsKey("aforo-product-type")
                                 ? Convert.ToString(context.Variables["aforo-product-type"]) ?? "" : "").Trim().ToUpperInvariant();

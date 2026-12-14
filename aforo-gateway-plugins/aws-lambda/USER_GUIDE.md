@@ -1,6 +1,6 @@
 # aforo-metering-lambda — User Guide
 
-**Version:** 2.7.1 · **Updated:** 2026-11-27 · **Audience:** engineers running AWS API Gateway who want API usage metered into Aforo from CloudWatch access logs.
+**Version:** 2.10.0 · **Updated:** 2026-12-11 · **Audience:** engineers running AWS API Gateway who want API usage metered into Aforo from CloudWatch access logs.
 
 ## What you'll build
 
@@ -117,7 +117,7 @@ aws lambda update-function-configuration \
 ```
 
 > ⚠ MCP detection needs the request body in the access log (`requestBody`). API Gateway does not log bodies, so in practice use the metering proxy below, which sees the body itself.
-> ⚠ `agentId` comes only from the JSON-RPC payload at `params._meta.agent_id`. There is no header fallback — that path was removed in 2.0.0 as a spoof vector.
+> ⚠ `agentId` is never taken from the request: not from a header (removed in 2.0.0) and, since 2.9.0, not from `params._meta.agent_id` either. Without a verified agent the event keeps `PRODUCT_TYPE`; use the metering proxy, where the agent comes from the credential, the upstream, `AGENT_ID` or the API.
 
 ## AI Agent and MCP Server (metering proxy)
 
@@ -140,10 +140,12 @@ The customer exchanges its client credentials for a 15-minute RS256 JWT and send
 ```bash
 TOKEN=$(curl -s -X POST https://org.aforo.ai/oauth/token \
   -d grant_type=client_credentials -d client_id=$CLIENT_ID -d client_secret=$CLIENT_SECRET | jq -r .access_token)
-curl -H "Authorization: Bearer $TOKEN" -H "x-session-id: run-42" https://<api>/prod/v1/messages -d '{...}'
+curl -H "Authorization: Bearer $TOKEN" https://<api>/prod/v1/messages -d '{...}'
 ```
 
-Deploy `key-authorizer.js` with `AFORO_TENANT_ID` set to your tenant id (see [AUTHORIZER.md](AUTHORIZER.md#client-credential-jwts-ai-agent-and-mcp-server-customers)). Its context carries `customerId`, `keyId`, `subscriptionId`, `agentId` (the token's `agent_id` claim). That `agentId` is the only agent id `AI_AGENT` billing trusts; client headers such as `X-Agent-Id` are never used.
+Deploy `key-authorizer.js` with `AFORO_TENANT_ID` set to your tenant id (see [AUTHORIZER.md](AUTHORIZER.md#client-credential-jwts-ai-agent-and-mcp-server-customers)). Its context carries `customerId`, `keyId`, `subscriptionId`, `agentId` (the token's `agent_id` claim). That `agentId` is the only agent id `AI_AGENT` billing trusts; client headers such as `X-Agent-Id` are never used. An agent may also send its client secret as the bearer value (2.9.0): it is checked with Aforo like a customer key, and Aforo's answer names the agent.
+
+Set `AforoProductId` (`AFORO_PRODUCT_ID`) to the Aforo product the API sells (2.9.0). Without it, any live key of your customers opens the API, including a key bought for another of your products. See [AUTHORIZER.md](AUTHORIZER.md#one-product-per-api-aforo_product_id-290).
 
 ### 2. The proxy integration
 
@@ -156,27 +158,58 @@ With SAM, set `UpstreamUrl` (or `UpstreamFunction`) and `DeployKeyAuthorizer=tru
 |---|---|---|
 | `UPSTREAM_URL` | — | HTTP(S) base URL. The request path (`event.path`) and query are appended; method, headers and body are forwarded. |
 | `UPSTREAM_FUNCTION` | — | Lambda name/ARN, used when `UPSTREAM_URL` is empty. Invoked synchronously with the API Gateway proxy event; must return a proxy response (`statusCode`, `headers`, `body`, `isBase64Encoded`). |
-| `UPSTREAM_TIMEOUT_MS` | `25000` | Upstream error or timeout → `502` to the client, recorded with status 502. |
+| `UPSTREAM_TIMEOUT_MS` | `25000` | No answer in time → `504` to the client, metered `TIMEOUT`; any other upstream failure → `502`, metered `ERROR`. Either way the record has `upstreamFailed` and no `AI_AGENT` session is counted for the call. A Lambda upstream that AWS will not run because its concurrency is used up (`TooManyRequestsException`) → `503` with `Retry-After: 1`, **not billed** (the upstream never ran); the proxy logs the AWS reason. |
 | `UPSTREAM_FORWARD_AUTH` | `false` | `true` forwards the client's `Authorization` header. By default it is removed: it is an Aforo credential. |
 
 The upstream receives `X-Aforo-Customer-Id` and `X-Aforo-Agent-Id` from the authorizer context; any `X-Aforo-*` header the client sent is removed first. The response (status, headers, body, `isBase64Encoded`) goes back to the client unchanged. Binary responses are returned base64-encoded, so add their media types to the API's `binaryMediaTypes`.
 
 Do not also subscribe an access log of the same stage to `aforo-metering`: both carry the same `requestId`, so the ingestor would keep whichever arrived first.
 
+### The Aforo limit: 429 when the customer's limit is used up (2.9.0)
+
+The proxy can refuse a call before your upstream sees it, as the Kong plugin's pre-flight check does. Deploy with `PreflightQuotaEnabled=true`:
+
+```bash
+sam deploy --parameter-overrides \
+  AforoApiKeySecretArn="$AFORO_API_KEY_SECRET_ARN" \
+  UpstreamUrl="$UPSTREAM_URL" \
+  DeployKeyAuthorizer=true AuthorizerTenantId="$AFORO_TENANT_ID" AforoTenantKeySecretArn="$AFORO_TENANT_KEY_SECRET_ARN" \
+  DefaultMetric="$CALL_METRIC" \
+  PreflightQuotaEnabled=true
+```
+
+For every call with a customer, the proxy asks Aforo (`POST /api/v1/quota/check`, with the metering key from `AforoApiKeySecretArn`) about each metric the call will be billed to: `DefaultMetric` or the matching `MetricMappings` rule, the tool-call metric for an MCP `tools/call`, and also `TokenMetric` for an `AI_AGENT` call. On `DENY` the client gets:
+
+```
+HTTP/1.1 429
+Retry-After: 30
+{"message":"<Aforo's reason>","retryAfter":30}
+```
+
+and your upstream is not called. `initialize`, `tools/list` and other JSON-RPC requests without a `tools/call` are never refused. The answer is cached per customer and metric (`ALLOW` for `PreflightQuotaCacheTtlMs`, `DENY` until its `Retry-After`). Under a hard limit on a call count, one check holds a batch of calls (`PreflightQuotaBatch`, default 10) and serves at most the calls Aforo held, so the limit holds exactly even when many containers run at once.
+
+When Aforo cannot answer within `PreflightQuotaTimeoutMs` (default 1000 ms), the call goes through (`PreflightQuotaFailOpen=true`), except for a customer Aforo last reported as prepaid, who gets `503` (`PreflightQuotaPrepaidFailClosed=true`). After `PreflightQuotaBreakerThreshold` failures in a row the proxy stops asking for `PreflightQuotaBreakerCooldownS`. The full table is in the [README](README.md#metering-proxy-the-aforo-limit-429-290).
+
+To see it work: give the customer a plan whose limit is small (a hard limit), call until it is used up, and the next call answers `429`. The proxy's log record for that call has `"status":429,"refused":"quota"`; it is not billed.
+
 ### 3. The metering function
 
 | Variable (aforo-metering) | |
 |---|---|
-| `PRODUCT_TYPE` | `AI_AGENT` for agent products. MCP tool calls become `MCP_SERVER` automatically when both `toolName` and `agentId` are known. |
+| `PRODUCT_TYPE` | `AI_AGENT` for agent products, `AGENTIC_API` for agentic ones, `MCP_SERVER` for MCP servers. MCP tool calls become `MCP_SERVER` automatically when both `toolName` and `agentId` are known. One stack has one type: deploy one stack per type with its own `InstanceName`. |
+| `AGENT_ID` | The agent when neither the credential nor the upstream names one (default: the API's `apiId`). |
 | `DEFAULT_METRIC` / `METRIC_MAPPINGS` | The per-call metric (quantity 1). |
 | `MCP_METRIC` | Metric for MCP tool calls no mapping names (default `DEFAULT_METRIC`). |
 | `TOKEN_METRIC` | `AI_AGENT`: metric of the token event (default `Tokens Consumed`; empty turns it off). |
 
 Per record, `aforo-metering` emits:
 
-- **AI_AGENT**: one call event (`agentId` from the record, `sessionId` = record `sessionId` else `requestId`, `traceId` when present, `sessionBoundary: SESSION_END` when signalled, key `<requestId>`), plus, when the record has tokens, a token event: `metricName` = `TOKEN_METRIC`, `quantity` = input + output tokens, `metadata.input_tokens / output_tokens / model_name / model_provider`, key `<requestId>:tokens`. A record without an `agentId` is skipped (`productType AI_AGENT missing agentId`).
-- **MCP**: one event per `tools/call` (a JSON-RPC batch gives several), key `<requestId>:mcp:<index>`, `toolName`, `agentId` (authorizer first, else `params._meta.agent_id`).
-- An `x-trace-id` in AWS X-Ray form (`Root=1-…;Parent=…`) is reduced to the root id.
+- **The agent** (`AI_AGENT`, `MCP_SERVER`): the credential's `agent_id` (authorizer) → the upstream's `x-aforo-agent-id` → `AGENT_ID` → the API's `apiId`. Never anything the client sent.
+- **AI_AGENT**: one call event (`sessionId` = the upstream's session header else `requestId`, `traceId` = a hash of customer + agent + session, `sessionBoundary: SESSION_END` when signalled, key `<requestId>`), plus, when the record has tokens, a token event: `metricName` = `TOKEN_METRIC`, `quantity` = input + output tokens (or the upstream's `x-aforo-quantity` when no split is reported), `model` and `provider` (the ingestor's own fields), `metadata.input_tokens / output_tokens / model_name / model_provider`, key `<requestId>:tokens`. With `SessionMetric` set (2.9.0), each call also sends a **session event**: `metricName` = `SESSION_METRIC`, `quantity` 1, key `session:<traceId>`. Every call of a conversation sends the same key, so Aforo keeps the first and drops the rest: the unit counts **conversations, not calls**. Set `DefaultMetric` to the same name to send no separate per-call event. Never put a session unit (e.g. `Agent Sessions`) on `DefaultMetric` alone: every call would be billed as a session. A conversation is the upstream's `x-aforo-session-id`; without it, each call is one. `SESSION_END` rides on the token event (or on the separate call event); with `DefaultMetric` = `SessionMetric` and no token event it is not sent. The quota check asks about the session unit with `estimatedQuantity: 0`, so a hard limit on sessions counts conversations; at the limit no new conversation starts, and an open one cannot continue either.
+- **AGENTIC_API**: one event per call; `traceId` (the goal Aforo groups calls into) = the upstream's `x-aforo-trace-id`, else the request id. The client's `traceparent` is never the goal.
+- **MCP**: one event per `tools/call` (a JSON-RPC batch gives several), key `<requestId>:mcp:<index>`, `toolName`, `agentId` as above, `sessionId` = the upstream's `x-aforo-session-id`, else the `Mcp-Session-Id` it answered with (hashed to 64 characters when longer), else none. The client's own `Mcp-Session-Id` request header is never used: Aforo bills MCP session time per session, and a client could rotate it.
+- The upstream's `x-aforo-quantity` is the quantity of an `API` / `AGENTIC_API` call event.
+- A call the proxy refused (`429`, Aforo limit) is never billed.
 
 ### Usage record format
 
@@ -186,24 +219,35 @@ One line of JSON per call on the proxy's stdout (no Lambda prefix; a prefixed li
 {"aforoUsage":1,"requestId":"c0ffee-…","httpMethod":"POST","resourcePath":"/{proxy+}","path":"/v1/messages",
  "status":200,"responseLatency":412,"responseLength":1834,"stage":"prod",
  "customerId":"cust_1","keyId":"key_1","subscriptionId":"sub_1","agentId":"agent_7",
- "requestHeaders":{"traceparent":"00-…-01","x-session-id":"run-42"},
- "sessionId":"run-42","sessionBoundary":"SESSION_END",
+ "apiId":"a1b2c3d4e5","requestHeaders":{"traceparent":"00-…-01"},
+ "sessionId":"conv-42","sessionBoundary":"SESSION_END","traceId":"campaign-9","quantity":3,
  "mcp":[{"toolName":"search","agentId":"agent_7"}],
  "tokens":{"input":250,"output":60,"model":"claude-sonnet-4-6","provider":"anthropic"}}
 ```
 
-`customerId`, `keyId`, `subscriptionId`, `agentId` come only from `event.requestContext.authorizer`. `requestHeaders` holds only `traceparent`, `tracestate`, `x-trace-id`, `x-request-id`, `x-session-id` (lower-cased). `sessionId`, `sessionBoundary`, `mcp`, `tokens` appear only when known. Request and response bodies and the `Authorization` header are never logged; a body that cannot be parsed changes nothing for the client.
+`customerId`, `keyId`, `subscriptionId`, `agentId` come only from `event.requestContext.authorizer`; `apiId` from `event.requestContext`. `sessionId`, `traceId`, `upstreamAgentId` and `quantity` come only from the upstream's response headers. `requestHeaders` holds only `traceparent`, `tracestate`, `x-trace-id`, `x-request-id`, `x-session-id` (lower-cased), for correlation; none of them is billing identity. `sessionId`, `sessionBoundary`, `traceId`, `upstreamAgentId`, `quantity`, `mcp`, `tokens` appear only when known. With `LLM_USAGE_ENABLED` (2.10.0) an LLM answer adds `llm` instead of `tokens`: `{"api","provider","model","responseId","correlationId","responseIdTrusted","stream","serviceTier","tokens":{"INPUT":…,"OUTPUT":…,"CACHE_READ":…,"CACHE_WRITE":…,"REASONING":…}}` (types above zero only), plus `"estimated":{"reason","types"}` when a count is an estimate. Counts and ids only. Request and response bodies and the `Authorization` header are never logged; a body that cannot be parsed changes nothing for the client.
 
 ### Upstream contract
 
 To bill tokens, the upstream reports usage in either form (headers win):
 
 - Response headers `x-aforo-input-tokens`, `x-aforo-output-tokens`, and optionally `x-aforo-model`, `x-aforo-model-provider`; or
-- A JSON response body with `usage.input_tokens` / `usage.output_tokens` (Anthropic shape) or `usage.prompt_tokens` / `usage.completion_tokens` (OpenAI shape), and `model`. Bodies over 1 MB and streamed (SSE) responses are not inspected.
+- A JSON response body with `usage.input_tokens` / `usage.output_tokens` (Anthropic shape) or `usage.prompt_tokens` / `usage.completion_tokens` (OpenAI shape), and `model`; or a streamed (`text/event-stream`) answer with Anthropic's `message_start` / `message_delta` usage, or OpenAI's usage chunk (`stream_options: {"include_usage": true}`). Bodies over 1 MB and compressed bodies are not inspected. The provider is `x-aforo-model-provider`, else the model's family (`nova` → amazon, `claude` → anthropic, `gpt` → openai, …), else the body's shape.
 
-Sessions: the client's `x-session-id` request header names the session; when it sends none, the upstream may return `x-aforo-session-id`. `x-aforo-session-end: true` on the response, or `x-session-end: true` on the request, marks the call as `SESSION_END`.
+The upstream reports everything else with the **same response headers as for the Kong plugin** (names configurable, `Upstream*Header` parameters), so one backend is billed the same behind Kong and AWS:
+
+| Response header | Meaning |
+|---|---|
+| `x-aforo-session-id` | The `AI_AGENT` session this call belongs to. Without it, each call is its own session. The client's `x-session-id` is not used (2.9.0). For an MCP tool call, the session; without it, the upstream's `Mcp-Session-Id` response header. |
+| `x-aforo-trace-id` | The `AGENTIC_API` goal this call belongs to (e.g. a campaign id). Without it, each call is its own goal. |
+| `x-aforo-agent-id` | The agent, when the caller's credential names none. |
+| `x-aforo-quantity` | The units of this call; for `AI_AGENT`, its tokens when `x-aforo-input-tokens` / `-output-tokens` are not sent. |
+
+`x-aforo-session-end: true` on the response, or `x-session-end: true` on the request, marks the call as `SESSION_END`.
 
 MCP: send JSON-RPC 2.0 `tools/call` requests (single or batch) as the POST body; `params.name` is the tool.
+
+**LLM token usage (2.10.0, off by default).** With `LlmUsageEnabled` `true` (and `LlmUsagePaths` naming the LLM routes, e.g. `/v1/,/v1beta/`), the proxy reads OpenAI Chat Completions and Responses, Anthropic Messages and Gemini answers itself, streamed or not, including cached, cache-write and reasoning tokens, and `aforo-metering` sends them as one compound event per answer in place of the `TOKEN_METRIC` event. The `x-aforo-cache-read-tokens`, `x-aforo-cache-write-tokens` and `x-aforo-reasoning-tokens` headers join the two above. A stream that ends without its usage report (OpenAI without `include_usage`, a provider error, the proxy's timeout) is billed with an estimate marked `tokens_estimated`. Only real LLM answers are read: an answer without its provider's markers (for example `"object": "chat.completion"`) sends no token event. The event is keyed by the provider's response id only when `UpstreamUrl` points at a provider's own host (`api.openai.com`, `*.openai.azure.com`, `api.anthropic.com`, the Gemini and Vertex AI hosts); for a self-hosted or OpenAI-compatible server it is keyed by the API Gateway request id, because some of them reuse ids and Aforo would drop the later call as a duplicate. If your server gives every answer its own id and you want the proxy and an SDK wrapper metering the same answer to count once, add its host to `LlmTrustedResponseIdHosts`. Mapping, settings and limits: README, "Metering proxy: LLM token usage".
 
 ## Configuration reference
 
@@ -229,8 +273,9 @@ Full env-var / SAM-parameter table is in [README.md](README.md#configuration). Y
 | A status you expected is missing | It is in `EXCLUDE_STATUS_CODES` | Set the list you want, or `none` to meter every status. |
 | `... not delivered (transient failure or Lambda deadline)` | Ingestor unreachable, 5xx/408/429 for the whole retry window | The invocation fails and Lambda retries it twice; after that the record is in the failure queue for 14 days (`aforo-metering-failures` from SAM, `aforo-metering-<id>-failures` from the one-click install; its alarm fires) — replay it as shown in the README. |
 | `MCP_ENABLED=true` but no MCP events | Request body not present in the access log | API Gateway doesn't log bodies; use the metering proxy (AI Agent and MCP Server section). |
-| `Skipped: {"productType AI_AGENT missing agentId …":N}` | The authorizer context has no `agentId` | The client-credential JWT carries no `agent_id` claim, or the route uses a customer key. Client headers are never used as the agent id. |
-| Proxy calls answered but no events | Proxy log group not subscribed, or the subscription filter pattern is a JSON pattern | The SAM stack subscribes `/aws/lambda/aforo-metering-proxy` with the term pattern `"aforoUsage"`; check `aws logs describe-subscription-filters`. |
+| `Skipped: {"productType AI_AGENT missing agentId …":N}` | No agent from any trusted source | An access-log line (not a proxy record) without an authorizer `agentId`: route `AI_AGENT` calls through the metering proxy, or set `AGENT_ID`. Client headers are never used as the agent id. |
+| Proxy calls answered but no events | Proxy log group not subscribed, or the subscription filter pattern is a JSON pattern | The SAM stack subscribes `/aws/lambda/aforo-metering-proxy` (`…-proxy-<InstanceName>` with an `InstanceName`) with the term pattern `"aforoUsage"`; check `aws logs describe-subscription-filters`. |
+| An MCP client logs an error on `GET /mcp` (its stream for server messages) | API Gateway REST APIs buffer responses, so a long-lived SSE stream cannot pass through | Have the MCP server answer `GET` with `405 Method Not Allowed`; the official MCP SDK clients then go on without it, and every `POST` (tools, answers) works. Server-initiated messages need an API that streams (HTTP API to an ALB, or Kong). |
 | Margin-guard env vars set but nothing blocks | This Lambda is async and informational for margin guard | Deploy the Lambda Authorizer (`AUTHORIZER.md`) for real-time enforcement; the metering function can't block live calls. |
 
 ## What this guide does NOT cover

@@ -56,6 +56,11 @@
     <Get assignTo="private.aforo.quantitySource">
         <Key><Parameter>quantity_source</Parameter></Key>
     </Get>
+    <!-- Metric names of the LLM token usage an upstream reports in
+         x-aforo-*-tokens response headers (3.3.0, read by aforo-metering.js) -->
+    <Get assignTo="private.aforo.tokenMetrics">
+        <Key><Parameter>token_metrics</Parameter></Key>
+    </Get>
     <Get assignTo="private.aforo.jwtValidationEnabled">
         <Key><Parameter>jwt_validation_enabled</Parameter></Key>
     </Get>
@@ -114,5 +119,8 @@
     </Get>
     <Get assignTo="private.aforo.product.statusOutcomes">
         <Key><Parameter>status_outcomes</Parameter><Parameter ref="verifyapikey.AforoVerifyApiKey.apiproduct.name"/></Key>
+    </Get>
+    <Get assignTo="private.aforo.product.tokenMetrics">
+        <Key><Parameter>token_metrics</Parameter><Parameter ref="verifyapikey.AforoVerifyApiKey.apiproduct.name"/></Key>
     </Get>
 </KeyValueMapOperations>

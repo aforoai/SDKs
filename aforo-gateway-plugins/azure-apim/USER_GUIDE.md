@@ -1,6 +1,6 @@
 # Aforo Metering — Azure APIM Policy — User Guide
 
-**Version:** 2.4.0 · **Updated:** 2026-11-25 · **Audience:** engineers who own an Azure API Management instance and need gateway-level metering for Aforo billing.
+**Version:** 2.7.0 · **Updated:** 2026-12-09 · **Audience:** engineers who own an Azure API Management instance and need gateway-level metering for Aforo billing.
 
 > These fragments have not been executed on a live APIM instance in this repository. Follow this guide on a non-production instance first and use APIM request tracing to confirm each step. `scripts/verify-on-apim.sh` automates that for the metering fragment.
 
@@ -15,9 +15,9 @@ There are two ways to configure the settings. Pick one.
 | | A. Context variables | B. Named Values + `aforo-context` |
 |---|---|---|
 | Settings live in | `set-variable` lines in your policy (or the `aforo-metering-config` fragment Aforo's one-click deploy creates) | APIM Named Values |
-| Customer | the APIM subscription id, or `aforo-customer-id` | verified JWT `customer_id` claim, else a subscription-to-customer map |
+| Customer | the APIM user Aforo provisioned (`aforo-<customer id>`), else the APIM subscription id, or `aforo-customer-id` | verified JWT `customer_id` claim, else the APIM user Aforo provisioned, else a subscription-to-customer map |
 | Fragments | `aforo-metering` | `aforo-context` + `aforo-metering` |
-| Use it when | your subscriptions are named after Aforo customer ids, or you set the customer yourself | callers present Aforo JWTs, or subscription ids differ from Aforo customer ids; this is what release 2.1.0 installed |
+| Use it when | the keys were provisioned from Aforo (it creates the `aforo-<customer id>` users), your subscriptions are named after Aforo customer ids, or you set the customer yourself | callers present Aforo JWTs, or subscription ids differ from Aforo customer ids; this is what release 2.1.0 installed |
 
 ## Prerequisites
 
@@ -53,6 +53,7 @@ For JWT identity add these (and `aforo-api-key`, above):
 ```bash
 nv aforo-openid-config-url "https://org.aforo.ai/.well-known/openid-configuration"   # discovery document, not the JWKS
 nv aforo-jwt-issuer "https://auth.aforo.ai"
+nv aforo-jwt-audience "https://api.aforo.ai"   # the aud of Aforo tokens; any other aud, or none, gets 401
 nv aforo-org-service-url "https://org.aforo.ai"
 nv aforo-tenant-id "<your Aforo tenant id>"   # a token for any other tenant gets 401 TENANT_MISMATCH
 ```
@@ -126,6 +127,16 @@ Path B:
 </policies>
 ```
 
+**Product type (2.6.0).** Set `aforo-product-type` before the include for each product that is not a plain API: in the APIM product's policy (it covers every API of the product) or in the API's. `API` is the default.
+
+| Product | Add before the include | The upstream may send (response headers) |
+|---|---|---|
+| Agentic API | `<set-variable name="aforo-product-type" value="AGENTIC_API" />` | `X-Aforo-Trace-Id`: the goal this call belongs to. Without it each request is its own goal. |
+| AI agent | `<set-variable name="aforo-product-type" value="AI_AGENT" />` and, optionally, `<set-variable name="aforo-agent-id" value="support-bot" />` (at most 36 characters; default: the APIM API id) | `X-Aforo-Agent-Id`, `X-Aforo-Session-Id`. Without a session header each request is its own session. |
+| MCP server | `<set-variable name="aforo-product-type" value="MCP_SERVER" />` and `aforo-default-metric` = the product's tool-call metric | `X-Aforo-Agent-Id` (default: the customer), `X-Aforo-Session-Id` or MCP's own `Mcp-Session-Id`. Only `tools/call` is metered. Path A: capture the body in inbound (the `aforo-mcp-body` line in the README); path B: `aforo-context` captures it. |
+
+Rename a header with `aforo-agent-id-header`, `aforo-session-id-header` or `aforo-trace-id-header`, or set one to `none` to ignore it. These come from the upstream's response, never from the client: a client cannot choose which agent, session or goal it is billed to.
+
 A fragment holds statements only, so where it runs is decided by where you include it. The `aforo-delivery-mode` line and the `aforo-metering-eventhub` include go together: with the first and not the second, nothing is sent.
 
 ## Step 4 — Send a request and check the event
@@ -143,20 +154,25 @@ Then the negative cases:
 - A call that returns 401, 403 or 429, or a call to `/health` → no event (default exclusions).
 - Path B: a subscription that is not in `aforo-subscription-customer-map`, without an Aforo JWT → no event (trace: `Not metered: no Aforo customer`).
 - `-H "X-Customer-Id: someone-else"` → ignored; attribution does not change.
+- `-H "traceparent: 00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"` on an `API` product → still `productType = API`, no `traceId`.
+- An `AI_AGENT` product whose upstream sends `X-Aforo-Agent-Id` longer than 36 characters → no event (trace: `Not metered: the upstream sent X-Aforo-Agent-Id with an unusable value`).
+- `tools/list` on an `MCP_SERVER` product → no event (trace: `an MCP_SERVER product meters tools/call only`).
 
 ## Troubleshooting
 
 | Symptom | Cause | Fix |
 |---|---|---|
-| Policy save fails: named value not found | A referenced Named Value doesn't exist. | `aforo-metering` needs four, `aforo-context` five, `aforo-jwt-validation` five (2.3.0 adds `aforo-api-key` and `aforo-tenant-id`), `aforo-margin-guard` one (`aforo-api-key`). Create the missing one (`none` for empty). |
+| Policy save fails: named value not found | A referenced Named Value doesn't exist. | `aforo-metering` needs four, `aforo-context` five, `aforo-jwt-validation` six (2.3.0 adds `aforo-api-key` and `aforo-tenant-id`, 2.5.0 adds `aforo-jwt-audience`), `aforo-margin-guard` one (`aforo-api-key`). Create the missing one (`none` for empty). |
 | Fragment upload fails with an XML parse error | Uploaded with format `xml`. | Use `rawxml`. |
 | No events at all | No customer resolves. | Path A: the request needs an APIM subscription, or set `aforo-customer-id`. Path B: check the JWT `customer_id` claim or add the subscription id to the map. |
 | The trace shows the send, Aforo shows nothing | The ingestor rejected the event: unknown metric, unknown customer, or a key without `usage:ingest`. `send-one-way-request` discards the response. | Set `aforo-default-metric` to a catalog metric; check the customer exists. |
 | 401 `TENANT_MISMATCH` | The token's `tenant_id` claim is missing or is not `aforo-tenant-id`. | Set `aforo-tenant-id` to your Aforo tenant id; tokens for another tenant are refused on purpose. |
-| 401 on every request after adding JWT validation | `aforo-openid-config-url` is a bare JWKS URL (`openid-config` needs a discovery document), organization-service does not serve `/.well-known/openid-configuration` yet, or `aforo-jwt-issuer` is not the tokens' `iss`. | `curl -s https://org.aforo.ai/.well-known/openid-configuration` must return JSON with `"issuer": "https://auth.aforo.ai"`. See the README, "What this does not cover". |
+| 401 on every request after adding JWT validation | `aforo-openid-config-url` is a bare JWKS URL (`openid-config` needs a discovery document), organization-service does not serve `/.well-known/openid-configuration` yet, `aforo-jwt-issuer` is not the tokens' `iss`, or `aforo-jwt-audience` is not their `aud`. | `curl -s https://org.aforo.ai/.well-known/openid-configuration` must return JSON with `"issuer": "https://auth.aforo.ai"`. See the README, "What this does not cover". |
 | Fragment `aforo-metering-eventhub` is refused: logger not found | The forwarder template (step 1b) has not created `aforo-metering-logger`. | Deploy it, then import the fragment. |
 | *Event Hub*: no events in Aforo, the hub has messages | The Function is not running, cannot read the hub, or its `AFORO_API_KEY` is wrong. | Check the Function's logs; see `eventhub-forwarder/README.md`, "Troubleshooting". |
-| MCP requests metered as standard API | `aforo-mcp-enabled` is not `true`, or the request body was not captured in inbound. | Include `aforo-context`, or add the `aforo-mcp-body` line from the README. |
+| MCP requests metered as standard API | `aforo-mcp-enabled` is not `true` and the product type is not `MCP_SERVER`, or the request body was not captured in inbound. | Set `aforo-product-type` to `MCP_SERVER`; include `aforo-context`, or add the `aforo-mcp-body` line from the README. |
+| `AI_AGENT`, `AGENTIC_API` or MCP calls missing | The APIM trace (source `aforo-metering`) says why: an unusable upstream header, no agent id, or a customer id over 36 characters as the MCP agent. | Fix the upstream header, set `aforo-agent-id`, or shorten the API id. |
+| Calls that used to be `AGENTIC_API` now arrive as `API` (2.6.0) | A client's `traceparent` no longer makes a call `AGENTIC_API`. | Set `aforo-product-type` to `AGENTIC_API` on that product. |
 
 ## What this guide does NOT cover
 
@@ -164,3 +180,4 @@ Then the negative cases:
 - A run on Azure. Neither delivery mode has run on a live APIM instance in this repository; the forwarder is tested against a mock ingestor.
 - Fetching metric mappings from the catalog automatically.
 - The optional preflight, margin-guard and compound fragments: see the README, "Optional fragments", and the CHANGELOG for the lines a 2.1.0 install needs.
+- LLM token billing with `aforo-compound-metering` (2.8.0, off by default): see the README, "LLM token usage". Streamed LLM answers are not read by APIM. Only answers with their provider's markers (for example `"object": "chat.completion"`) are billed as tokens. For a self-hosted or OpenAI-compatible backend, the token event is keyed by the APIM request id, not the response id, because some of these servers reuse ids and Aforo would drop the later call as a duplicate; if your backend gives every answer its own id, add its host to the context variable `aforo-compound-llm-trusted-hosts`.

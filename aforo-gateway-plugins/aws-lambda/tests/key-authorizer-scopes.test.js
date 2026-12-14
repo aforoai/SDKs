@@ -14,6 +14,7 @@ const crypto = require('crypto');
 
 process.env.AFORO_TENANT_KEY = 'sk_live_tenant_test_key';
 process.env.AFORO_TENANT_ID = 'tenant-42';
+process.env.AFORO_JWT_AUDIENCE = 'https://api.aforo.ai';
 process.env.AFORO_JWKS_URL = 'https://jwks.test/.well-known/jwks.json';
 process.env.CACHE_TTL_MS = '60000';
 delete process.env.AFORO_ROUTE_SCOPES;
@@ -47,7 +48,7 @@ function jwt(scopes) {
     const now = Math.floor(Date.now() / 1000);
     const h = b64({ alg: 'RS256', kid: 'aforo-v1', typ: 'JWT' });
     const p = b64({
-        sub: 'cust-1', iss: 'https://auth.aforo.ai', iat: now, exp: now + 900, jti: crypto.randomUUID(),
+        sub: 'cust-1', iss: 'https://auth.aforo.ai', aud: 'https://api.aforo.ai', iat: now, exp: now + 900, jti: crypto.randomUUID(),
         tenant_id: 'tenant-42', customer_id: 'cust-1', key_id: 'key-9', subscription_ids: ['sub-1'], scopes,
     });
     const s = crypto.sign('RSA-SHA256', Buffer.from(`${h}.${p}`), privateKey).toString('base64url');

@@ -2,7 +2,7 @@
 
 One custom policy, **`aforo-metering`**, that Aforo applies to an API instance in Anypoint API Manager. On every call it checks the end customer's **Aforo API key**, refuses a customer whose hard limit is used up (**429**), lets the call through, and sends the call's usage to Aforo after the response. Your API needs no Aforo code.
 
-**Version:** 3.4.0 · Apache-2.0 · [Changelog](CHANGELOG.md) · [User guide](USER_GUIDE.md)
+**Version:** 3.5.0 · Apache-2.0 · [Changelog](CHANGELOG.md) · [User guide](USER_GUIDE.md)
 
 Target: **Mule 4 runtimes as API gateways** (CloudHub, CloudHub 2.0, Runtime Fabric, hybrid), Mule 4.4 or later, Java 8, 11 or 17. Flex Gateway is not covered (it needs a separate PDK policy).
 
@@ -14,7 +14,7 @@ Aforo's organization service does this when you connect your Anypoint org and de
 
 | What | Where | Notes |
 |---|---|---|
-| Policy asset `aforo-metering` **3.4.0** | your org's Exchange, groupId = your **Anypoint organization id** | the jar `aforo-metering-3.4.0-mule-policy.jar` plus its definition [`aforo-metering.yaml`](aforo-metering/aforo-metering.yaml) (classifier `policy-definition`) |
+| Policy asset `aforo-metering` **3.5.0** | your org's Exchange, groupId = your **Anypoint organization id** | the jar `aforo-metering-3.5.0-mule-policy.jar` plus its definition [`aforo-metering.yaml`](aforo-metering/aforo-metering.yaml) (classifier `policy-definition`) |
 | The policy, applied to each API instance | API Manager, per API instance (and environment) | with the [configuration properties](USER_GUIDE.md#configuration-properties) for the Aforo product it sells: `aforo-product-id`, `product-type`, metrics, quota |
 | The product ↔ API instance mapping | Aforo, `gateway_product_meterings` | provider `mulesoft`, `gateway_resource_id` = the API instance id |
 
@@ -110,6 +110,21 @@ Every event carries `customerId`, `metricName`, `quantity`, `idempotencyKey` (a 
 | `X-Aforo-Session-Id` | session (AI_AGENT, MCP_SERVER), at most 64 characters |
 | `X-Aforo-Trace-Id` | goal / trace (AGENTIC_API), at most 128 characters |
 | `Mcp-Session-Id` | MCP's own session header; the MCP session when `X-Aforo-Session-Id` is absent |
+| `x-aforo-input-tokens`, `x-aforo-output-tokens`, `x-aforo-cache-read-tokens`, `x-aforo-cache-write-tokens`, `x-aforo-reasoning-tokens` (3.5.0) | LLM token usage of this call, see [LLM token usage](#llm-token-usage-350) |
+| `x-aforo-model` (3.5.0) | the model those tokens were used on, at most 128 characters (longer is cut) |
+| `x-aforo-model-provider` (3.5.0) | its provider (`openai`, `anthropic`, `google`, ...), at most 64 characters (longer is cut) |
+
+### LLM token usage (3.5.0)
+
+An API that knows the token usage of its answer (an LLM proxy, an agent backend) reports it in response headers, the gateway header contract every Aforo gateway reads (aforo-metering-sdks `contract/LLM-USAGE-SPEC.md`, section 9). The counts are already disjoint: a token is counted under one type only (cached input tokens are `cache-read`, not `input`; reasoning tokens are `reasoning`, not `output`).
+
+- A count header that is missing, empty or not a non-negative integer (`-5`, `12.5`, `1e3`) reads as 0, and an unusable value is logged with `events skipped`. A count of 100000000000000 or more is dropped, as any quantity the ingestor would refuse.
+- Each type with a count above 0 adds one event to the call's events, in the order `INPUT`, `OUTPUT`, `CACHE_READ`, `CACHE_WRITE`, `REASONING`. All counts 0: no token event.
+- A token event has `tokenType`, `quantity` = the count, `model` and `provider` (when the API sends them), `metricName` from `token-metrics` (default `Agent Input Tokens`, `Agent Output Tokens`, `Agent Cache Read Tokens`, `Agent Cache Write Tokens`, `Agent Reasoning Tokens`), `metadata.unit` = `tokens`, and `idempotencyKey` = `{request id}:tokens:{TYPE}`.
+- It bills to the same customer as the call and carries the call's identity (product type, `agentId`, `sessionId`, `traceId`; for MCP_SERVER the first `tools/call`'s `toolName` and outcome), so it passes the same checks; `executionStatus`, `statusCode` and the other common fields are the call's. A call that bills nothing (excluded, refused, an MCP request without `tools/call`) bills no tokens.
+- The events wait and travel with the call's own events (same pending entry, same batches, same retries and put-backs).
+- Each metric must exist in the tenant's Aforo catalog; the ingestor refuses an unknown metric for that event only.
+- Request headers are never read: a client cannot report tokens.
 
 ## Delivery, latency and loss
 
@@ -140,7 +155,7 @@ The pending store's size is counted from a key listing, since the ObjectStore ha
 ```bash
 cd aforo-gateway-plugins/mulesoft/aforo-metering
 docker run --rm -v "$PWD":/src -v "$HOME/.m2":/root/.m2 -w /src eclipse-temurin:17 ./mvnw -B -ntp clean package
-# -> target/aforo-metering-3.4.0-mule-policy.jar
+# -> target/aforo-metering-3.5.0-mule-policy.jar
 ```
 
 Everything resolves from MuleSoft's public repository (`repository.mulesoft.org/releases`) and Maven Central: no Anypoint or Nexus EE credentials. The policy bundles the HTTP connector 1.10.3, the ObjectStore connector 1.2.2, the Java module 1.2.16 and the secure configuration property module 1.2.7. `./mvnw deploy -Danypoint.org.id=<org id>` publishes the jar and the definition to your Exchange (credentials in `~/.m2/settings.xml`, server id `exchange-server`).
@@ -179,7 +194,7 @@ There is no Mule 4 runtime that runs a custom policy offline: policies need the 
 ## Not part of this policy
 
 - **JWT validation.** Aforo ships no JWT policy for MuleSoft. If your API also accepts JWTs, use MuleSoft's own **JWT Validation** policy (as Kong's `jwt` plugin and Apigee's `VerifyJWT` are used on those gateways). This policy does not read JWT claims: the customer always comes from the Aforo key.
-- **Compound metering** (several metrics from one call, such as LLM input and output tokens with a shared `correlationId`) is not supported on MuleSoft. Send compound usage from your API with an Aforo SDK, or use a gateway that supports it.
+- **Compound metering from the response body** is not supported on MuleSoft: the policy does not read your API's answer for token counts. Your API can report LLM token usage in response headers instead ([LLM token usage](#llm-token-usage-350)), or send it with an Aforo SDK.
 - **Margin guard** is not supported on MuleSoft.
 - The 2.x YAML files for these (`compound-metering-policy.yaml`, `margin-guard-policy.yaml`, `preflight-quota-policy.yaml`, `jwt-validation-config.yaml`) were descriptions, not installable policies, and were removed in 3.0.0. The quota pre-flight is part of this policy (`quota-enabled`).
 

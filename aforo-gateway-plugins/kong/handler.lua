@@ -41,6 +41,8 @@ local unpack = unpack or table.unpack  -- luacheck: ignore 143
 -- the way it is.
 local event_util = require_sibling("event-util")
 local event_buffer = require_sibling("event-buffer")
+-- LLM usage capture (2.9.0): see llm-usage.lua.
+local llm_usage = require_sibling("llm-usage")
 local uuid = event_util.uuid
 local iso8601_utc = event_util.iso8601_utc
 local record_drop = event_util.record_drop
@@ -863,7 +865,7 @@ end
 
 local AforoMeteringHandler = {
     PRIORITY = 5,    -- Run after most other plugins
-    VERSION  = "2.8.6",
+    VERSION  = "2.9.0",
 }
 
 -- The event buffer and its delivery to the ingestor live in event-buffer.lua.
@@ -2394,6 +2396,199 @@ local function key_not_for_this_product(conf)
 end
 
 -- ────────────────────────────────────────────────────────────
+-- LLM usage (2.9.0). One compound event per LLM provider response, with
+-- disjoint token counts (aforo-metering-sdks contract/LLM-USAGE-SPEC.md).
+-- The reading is in llm-usage.lua; here only what touches Kong. Every step
+-- runs under pcall: metering never changes or fails a response.
+-- ────────────────────────────────────────────────────────────
+
+local COMPOUND_BATCH_PATH = "/api/v1/ingest/compound/batch"
+
+-- The compound batch URL: llm_usage_endpoint, else aforo_endpoint's scheme
+-- and host with the compound path (the ingestor has no /v1 alias for it).
+local function llm_endpoint(conf)
+    local own = non_empty_string(conf.llm_usage_endpoint)
+    if own then return own end
+    local base = type(conf.aforo_endpoint) == "string"
+        and conf.aforo_endpoint:match("^(https?://[^/?#]+)") or nil
+    return base and (base .. COMPOUND_BATCH_PATH) or nil
+end
+
+-- The event buffer's conf for LLM usage events: their own buffer, the
+-- compound answer format, at most 500 a batch (see event-buffer.lua).
+local function llm_destination(conf)
+    local endpoint = llm_endpoint(conf)
+    if not endpoint then return nil end
+    return {
+        aforo_endpoint    = endpoint,
+        api_key           = conf.api_key,
+        tenant_id         = conf.tenant_id,
+        flush_interval_ms = conf.flush_interval_ms,
+        flush_count       = math.min(tonumber(conf.flush_count) or 50, event_buffer.COMPOUND_MAX_BATCH),
+        result_format     = "compound",
+    }
+end
+
+local LLM_METRIC_SETTINGS = {
+    INPUT       = "llm_input_metric",
+    OUTPUT      = "llm_output_metric",
+    CACHE_READ  = "llm_cache_read_metric",
+    CACHE_WRITE = "llm_cache_write_metric",
+    REASONING   = "llm_reasoning_metric",
+}
+
+local function llm_metric_names(conf)
+    local names = {}
+    for token_type, setting in pairs(LLM_METRIC_SETTINGS) do
+        names[token_type] = clean_string(conf[setting], IDENTITY_LIMITS.metricName)
+            or llm_usage.DEFAULT_METRIC_NAMES[token_type]
+    end
+    return names
+end
+
+-- llm_product_type trimmed and upper-cased; API when unset. The ingestor
+-- needs a productType on every event: without one it infers AGENTIC_API from
+-- the compound event's traceId and refuses it (LLM-USAGE-SPEC.md section 1).
+local function llm_product_type(conf)
+    local v = type(conf.llm_product_type) == "string" and conf.llm_product_type:match("^%s*(.-)%s*$") or ""
+    return v ~= "" and string.upper(v) or "API"
+end
+
+-- Access phase: the request body (the model, and the text an INPUT estimate
+-- is made from when the provider reports no input count) and the path. The
+-- body is the one MCP / GraphQL detection already read when they did.
+local function llm_access(conf)
+    -- A compressed body cannot be read here.
+    if conf.llm_usage_identity_encoding ~= false then
+        kong.service.request.set_header("Accept-Encoding", "identity")
+    end
+    local body = kong.ctx.shared.aforo_raw_body
+    if body == nil and not kong.ctx.shared.aforo_body_unread then
+        local ok, raw = pcall(kong.request.get_raw_body)
+        body = ok and raw or nil
+        if body == nil then
+            local read, from_file = pcall(read_body_file)
+            body = read and from_file or nil
+        end
+    end
+    kong.ctx.shared.aforo_llm = llm_usage.new_reader({
+        path         = kong.request.get_path(),
+        request_body = body,
+        max_bytes    = conf.llm_usage_max_body_bytes,
+        started_at   = ngx.now(),
+        warn         = function(msg) kong.log.warn("[aforo-metering] ", msg) end,
+    })
+end
+
+-- body_filter: every chunk is looked at as it passes, never changed or held.
+local function llm_body_filter(reader)
+    if not reader.mode then
+        llm_usage.start(reader, kong.response.get_header("Content-Type"),
+                        kong.response.get_header("Content-Encoding"))
+    end
+    llm_usage.feed(reader, ngx.arg[1], ngx.arg[2], ngx.now())
+end
+
+-- The upstream's own counts (x-aforo-*-tokens, raw values), or nil when it
+-- sent none. llm-usage.lua uses them only when one holds a count.
+local function llm_header_counts()
+    local counts, present = {}, false
+    for token_type, header in pairs(llm_usage.COUNT_HEADERS) do
+        local v = kong.response.get_header(header)
+        if type(v) == "table" then v = v[1] end
+        if type(v) == "string" and v ~= "" then present = true end
+        counts[token_type] = v
+    end
+    return present and counts or nil
+end
+
+-- Log phase: build the event and buffer it for the compound endpoint.
+local function meter_llm_usage(conf, status)
+    local reader = kong.ctx.shared.aforo_llm
+    if type(reader) ~= "table" then return end
+    local service = kong.router.get_service()
+    local result = llm_usage.finish(reader, {
+        status          = status,
+        header_counts   = llm_header_counts(),
+        header_model    = kong.response.get_header(llm_usage.MODEL_HEADER),
+        header_provider = kong.response.get_header(llm_usage.PROVIDER_HEADER),
+        timed_out       = llm_usage.timed_out(reader, ngx.now(),
+                                              service and tonumber(service.read_timeout)),
+    })
+    if not result then
+        if reader.unreadable == "encoded" and llm_usage.api_from_path(reader.path) then
+            warn_throttled("llm_encoded", 300, "[aforo-metering] An LLM response on ",
+                reader.path, " was compressed, so its usage could not be read, and the upstream ",
+                "sent no x-aforo-*-tokens headers. Not metered. Keep llm_usage_identity_encoding ",
+                "on. Repeats suppressed for 300s.")
+        end
+        return
+    end
+
+    local customer_id = resolve_customer_id(conf, kong.client.get_consumer(), kong.request.get_headers())
+    if not non_empty_string(customer_id) then
+        warn_throttled("llm_no_customer", 60, "[aforo-metering] Skipping LLM usage on ", reader.path,
+            " -- no customer identity resolved (a verified JWT or a Kong consumer). Not metered. ",
+            "Repeats suppressed for 60s.")
+        return
+    end
+    local product_type = llm_product_type(conf)
+    local field, why = identity_problem({ customerId = customer_id, productType = product_type })
+    if field then
+        record_drop("invalid_field", 1)
+        warn_throttled("llm_identity_" .. field, 300, "[aforo-metering] Skipping LLM usage: ", field,
+            " ", why, ". Not metered. Repeats suppressed for 300s.")
+        return
+    end
+
+    local destination = llm_destination(conf)
+    if not destination then
+        warn_throttled("llm_no_endpoint", 300, "[aforo-metering] LLM usage not metered: no ",
+            "llm_usage_endpoint, and aforo_endpoint has no http(s) scheme and host to derive it ",
+            "from. Repeats suppressed for 300s.")
+        return
+    end
+
+    -- Session and trace from the upstream's response only, never the
+    -- client's headers (as for every other event). An unusable value is
+    -- left out of the metadata.
+    local session_id = non_empty_string(conf.session_id_header)
+        and upstream_identity(conf.session_id_header, IDENTITY_LIMITS.sessionId) or nil
+    local trace_id = non_empty_string(conf.trace_id_header)
+        and upstream_identity(conf.trace_id_header, IDENTITY_LIMITS.traceId) or nil
+    -- The agent, as for AI_AGENT routes: the upstream's response header, else
+    -- the configured agent id. AI_AGENT events need it (with session_id).
+    local agent_id = non_empty_string(conf.agent_id_header)
+        and upstream_identity(conf.agent_id_header, IDENTITY_LIMITS.agentId) or nil
+    agent_id = agent_id or non_empty_string(conf.agent_id)
+
+    local event = llm_usage.build_event(result, {
+        customer_id  = customer_id,
+        occurred_at  = iso8601_utc(ngx.now()),
+        metric_names = llm_metric_names(conf),
+        product_type = product_type,
+        agent_id     = agent_id,
+        session_id   = session_id,
+        trace_id     = trace_id,
+        request_id   = kong_request_id(),
+        -- The response id keys the event only when this host is a
+        -- provider's own (or listed in llm_trusted_response_id_hosts).
+        upstream_host = service and service.host,
+        trusted_hosts = conf.llm_trusted_response_id_hosts,
+        sha1_bin     = ngx.sha1_bin,
+        uuid4        = uuid,
+        cut          = escaped_string,
+    })
+    if not event then return end
+    local encoded, err = cjson.encode(event)
+    if not encoded then
+        kong.log.err("[aforo-metering] Could not encode an LLM usage event: ", err, ". Not metered.")
+        return
+    end
+    event_buffer.push(destination, encoded)
+end
+
+-- ────────────────────────────────────────────────────────────
 -- Access phase handler (runs before proxying to upstream)
 -- Currently a no-op that stashes trace context for correlation.
 -- Session 5 will add rate-limit enforcement here.
@@ -2443,6 +2638,17 @@ function AforoMeteringHandler:access(conf)
         kong.ctx.shared.aforo_mcp_answer =
             has_answered_call(request_jsonrpc(conf, product_type, kong.request.get_method()))
             and { parts = {}, size = 0 } or nil
+    end
+
+    -- LLM usage (2.9.0): the request body and the path, and an uncompressed
+    -- answer. Before the checks below: a request they refuse is not metered
+    -- anyway (aforo_refused).
+    if conf.llm_usage_enabled then
+        local ok, err = pcall(llm_access, conf)
+        if not ok then
+            warn_throttled("llm_access", 300, "[aforo-metering] LLM usage capture could not start (",
+                tostring(err), "). Repeats suppressed for 300s.")
+        end
     end
 
     -- ── JWT Validation (runs first — all subsequent checks depend on validated identity) ──
@@ -2586,6 +2792,19 @@ end
 -- never changes or holds it, so a streamed (SSE) answer still streams.
 -- ────────────────────────────────────────────────────────────
 function AforoMeteringHandler:body_filter(conf)
+    -- LLM usage (2.9.0). On a failure, the body is not read further: the
+    -- response still streams, and only x-aforo-*-tokens headers can meter it.
+    local reader = kong.ctx.shared.aforo_llm
+    if type(reader) == "table" and reader.mode ~= "failed" then
+        local ok, err = pcall(llm_body_filter, reader)
+        if not ok then
+            llm_usage.fail(reader)
+            warn_throttled("llm_body_filter", 300, "[aforo-metering] Could not read an LLM response (",
+                tostring(err), "); it is metered from x-aforo-*-tokens headers only. Repeats ",
+                "suppressed for 300s.")
+        end
+    end
+
     local answer = kong.ctx.shared.aforo_mcp_answer
     if type(answer) ~= "table" or answer.dropped then return end
     local chunk = ngx.arg and ngx.arg[1]
@@ -2633,6 +2852,17 @@ function AforoMeteringHandler:log(conf)
     -- batch it travelled in and taking every valid event with it.
     if method == "OPTIONS" and kong.request.get_header("Access-Control-Request-Method") then
         return
+    end
+
+    -- LLM usage (2.9.0): its own compound event, besides (or, with
+    -- llm_usage_request_event = false, instead of) the request's event.
+    if conf.llm_usage_enabled then
+        local ok, err = pcall(meter_llm_usage, conf, status)
+        if not ok then
+            warn_throttled("llm_log", 60, "[aforo-metering] LLM usage not metered (", tostring(err),
+                "). Repeats suppressed for 60s.")
+        end
+        if conf.llm_usage_request_event == false then return end
     end
 
     local consumer = kong.client.get_consumer()
@@ -3039,6 +3269,7 @@ AforoMeteringHandler._own_tags_reset = function() own_tags_retry_at = {} end
 AforoMeteringHandler._record_drop = record_drop
 AforoMeteringHandler._detect_grpc_call = detect_grpc_call
 AforoMeteringHandler._grpc_outcome = grpc_outcome
+AforoMeteringHandler._llm_endpoint = llm_endpoint
 AforoMeteringHandler._read_grpc_status_code = read_grpc_status_code
 AforoMeteringHandler._extract_grpc_status = extract_grpc_status
 AforoMeteringHandler._detect_graphql_call = detect_graphql_call

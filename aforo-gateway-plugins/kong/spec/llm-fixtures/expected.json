@@ -1,0 +1,188 @@
+{
+  "$comment": "Expected token counts per fixture after the disjoint mapping in contract/LLM-USAGE-SPEC.md. Every implementation (Node, Python, AWS proxy, Kong, Azure) tests against this file or a pinned copy of it. 'estimated' fixtures list the counts the provider reported; the rest is estimated by the rule in the spec and checked by each test.",
+  "openai-chat.json": {
+    "provider": "openai",
+    "api": "openai.chat.completions",
+    "model": "o4-mini-2025-04-16",
+    "responseId": "chatcmpl-AFX1fixture0001",
+    "serviceTier": "default",
+    "tokens": {
+      "INPUT": 176,
+      "CACHE_READ": 1024,
+      "OUTPUT": 172,
+      "REASONING": 128
+    }
+  },
+  "openai-chat-stream.sse": {
+    "provider": "openai",
+    "api": "openai.chat.completions",
+    "model": "gpt-4.1-2025-04-14",
+    "responseId": "chatcmpl-AFX1fixture0002",
+    "serviceTier": "default",
+    "tokens": {
+      "INPUT": 40,
+      "OUTPUT": 11
+    }
+  },
+  "openai-chat-stream-no-usage.sse": {
+    "provider": "openai",
+    "api": "openai.chat.completions",
+    "model": "gpt-4.1-2025-04-14",
+    "responseId": "chatcmpl-AFX1fixture0002",
+    "tokens": {},
+    "estimatedReason": "no_usage",
+    "outputText": "The sky is blue because of Rayleigh scattering.",
+    "estimatedOutput": 12
+  },
+  "openai-responses.json": {
+    "provider": "openai",
+    "api": "openai.responses",
+    "model": "o4-mini-2025-04-16",
+    "responseId": "resp_fixture0003",
+    "serviceTier": "default",
+    "tokens": {
+      "INPUT": 512,
+      "CACHE_READ": 1536,
+      "OUTPUT": 128,
+      "REASONING": 384
+    }
+  },
+  "openai-responses-stream.sse": {
+    "provider": "openai",
+    "api": "openai.responses",
+    "model": "o4-mini-2025-04-16",
+    "responseId": "resp_fixture0003",
+    "serviceTier": "default",
+    "tokens": {
+      "INPUT": 512,
+      "CACHE_READ": 1536,
+      "OUTPUT": 128,
+      "REASONING": 384
+    }
+  },
+  "anthropic-messages.json": {
+    "provider": "anthropic",
+    "api": "anthropic.messages",
+    "model": "claude-sonnet-4-5-20250929",
+    "responseId": "msg_fixture0004",
+    "serviceTier": "standard",
+    "tokens": {
+      "INPUT": 25,
+      "CACHE_WRITE": 2000,
+      "CACHE_READ": 3000,
+      "OUTPUT": 420
+    }
+  },
+  "anthropic-messages-stream.sse": {
+    "provider": "anthropic",
+    "api": "anthropic.messages",
+    "model": "claude-sonnet-4-5-20250929",
+    "responseId": "msg_fixture0005",
+    "serviceTier": "standard",
+    "tokens": {
+      "INPUT": 30,
+      "CACHE_READ": 4096,
+      "OUTPUT": 15
+    }
+  },
+  "anthropic-messages-stream-error.sse": {
+    "provider": "anthropic",
+    "api": "anthropic.messages",
+    "model": "claude-sonnet-4-5-20250929",
+    "responseId": "msg_fixture0005",
+    "serviceTier": "standard",
+    "tokens": {
+      "INPUT": 30,
+      "CACHE_READ": 4096
+    },
+    "estimatedReason": "error",
+    "outputText": "Hello! The answer",
+    "estimatedOutput": 5
+  },
+  "gemini-generate.json": {
+    "provider": "google",
+    "api": "gemini.generateContent",
+    "model": "gemini-2.5-flash",
+    "responseId": "gemfixture0006",
+    "tokens": {
+      "INPUT": 944,
+      "CACHE_READ": 4096,
+      "OUTPUT": 80,
+      "REASONING": 100
+    }
+  },
+  "gemini-stream.sse": {
+    "provider": "google",
+    "api": "gemini.generateContent",
+    "model": "gemini-2.5-flash",
+    "responseId": "gemfixture0007",
+    "tokens": {
+      "INPUT": 12,
+      "OUTPUT": 13,
+      "REASONING": 20
+    }
+  },
+  "gemini-stream-array.json": {
+    "provider": "google",
+    "api": "gemini.generateContent",
+    "model": "gemini-2.5-flash",
+    "responseId": "gemfixture0007",
+    "tokens": {
+      "INPUT": 12,
+      "OUTPUT": 13,
+      "REASONING": 20
+    }
+  },
+  "openai-responses-cache-write.json": {
+    "provider": "openai",
+    "api": "openai.responses",
+    "model": "o4-mini-2025-04-16",
+    "responseId": "resp_fixture0008",
+    "serviceTier": "default",
+    "tokens": {
+      "INPUT": 1000,
+      "OUTPUT": 600,
+      "CACHE_READ": 4000,
+      "CACHE_WRITE": 7000,
+      "REASONING": 200
+    }
+  },
+  "openai-chat-cache-write.json": {
+    "provider": "openai",
+    "api": "openai.chat.completions",
+    "model": "o4-mini-2025-04-16",
+    "responseId": "chatcmpl-AFX1fixture0009",
+    "serviceTier": "default",
+    "tokens": {
+      "INPUT": 76,
+      "OUTPUT": 172,
+      "CACHE_READ": 1024,
+      "CACHE_WRITE": 100,
+      "REASONING": 128
+    }
+  },
+  "anthropic-messages-thinking.json": {
+    "provider": "anthropic",
+    "api": "anthropic.messages",
+    "model": "claude-sonnet-4-5-20250929",
+    "responseId": "msg_fixture0010",
+    "serviceTier": "standard",
+    "tokens": {
+      "INPUT": 50,
+      "OUTPUT": 300,
+      "REASONING": 600
+    }
+  },
+  "anthropic-messages-stream-thinking.sse": {
+    "provider": "anthropic",
+    "api": "anthropic.messages",
+    "model": "claude-sonnet-4-5-20250929",
+    "responseId": "msg_fixture0011",
+    "serviceTier": "standard",
+    "tokens": {
+      "INPUT": 20,
+      "OUTPUT": 150,
+      "REASONING": 350
+    }
+  }
+}

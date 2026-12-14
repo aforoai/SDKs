@@ -452,6 +452,38 @@ That is all; the MCP server needs no Aforo code. (`mcp_enabled=true` turns the s
 | `X-Aforo-Session-Id` / `Mcp-Session-Id` | optional | no session |
 | `X-Aforo-Metric` | optional | `default_metric` / mappings |
 
+## Step 8 (optional) — Meter LLM token usage
+
+If the service proxies an LLM provider (OpenAI Chat Completions or Responses, Anthropic Messages, Google Gemini), turn on token metering:
+
+```bash
+curl -X PATCH http://localhost:8001/services/llm-service/plugins/<plugin-id> \
+  --data "config.llm_usage_enabled=true"
+```
+
+The events go out with `productType` `API` (the `llm_product_type` default), which the ingestor accepts with nothing more than the customer. To bill them under an AI Agent product, set `llm_product_type=AI_AGENT` and make sure every call has an agent and a session: `agent_id_header` (or `agent_id`) and `session_id_header` naming headers your upstream returns. The ingestor refuses AI_AGENT events without them.
+
+Each provider response then becomes one compound event at `POST /api/v1/ingest/compound/batch` (derived from `aforo_endpoint`; set `llm_usage_endpoint` to override) with one measurement per token type the provider reported: `INPUT`, `OUTPUT`, `CACHE_READ`, `CACHE_WRITE`, `REASONING`. Create the metrics in your Aforo catalog first: by default they are `Agent Input Tokens`, `Agent Output Tokens`, `Agent Cache Read Tokens`, `Agent Cache Write Tokens` and `Agent Reasoning Tokens` (rename them with the `llm_*_metric` settings).
+
+Check it with one non-streamed call through Kong:
+
+```bash
+curl -s http://localhost:8000/v1/chat/completions \
+  -H "apikey: <consumer key>" -H "Content-Type: application/json" \
+  -d '{"model":"gpt-4.1-mini","messages":[{"role":"user","content":"Say hi"}]}' >/dev/null
+```
+
+Within `flush_interval_ms` the Kong log shows `Flushed 1 events to Aforo (status=202)`, and the event appears under the consumer's customer with `metadata.llm_api = openai.chat.completions`.
+
+- **Streaming works as is.** The stream reaches the client unchanged and unbuffered. For OpenAI Chat Completions, have the client send `"stream_options": {"include_usage": true}`; without it OpenAI sends no counts and the event is an estimate (`metadata.tokens_estimated_reason = no_usage`).
+- **The plugin asks the upstream for uncompressed answers** (`Accept-Encoding: identity`), because a compressed body cannot be read. Turn that off with `llm_usage_identity_encoding=false` only if the upstream reports its counts in `x-aforo-*-tokens` response headers.
+- **Per-call fee as well?** The request's own event (`default_metric`) is still sent. To bill tokens only: `config.llm_usage_request_event=false`.
+- **Self-hosted or OpenAI-compatible upstream?** The event is keyed by the provider's response id only when the service's host is the provider's own (`api.openai.com`, `*.openai.azure.com`, `api.anthropic.com`, the Gemini and Vertex AI hosts). For any other host it is keyed by Kong's request id, because some compatible servers reuse their ids and Aforo would drop the later call as a duplicate. If your server gives every answer its own id and you want the gateway and an SDK wrapper metering the same answer to count once, list its host: `--data "config.llm_trusted_response_id_hosts=llm.internal.example"`.
+- **Only real LLM answers are billed.** An answer is read only when it carries its provider's markers (for example `"object": "chat.completion"`); anything else on the route sends no token event. A server that omits them can report its counts in `x-aforo-*-tokens` response headers instead.
+- **Cut streams are estimated,** not lost: a client that disconnects, a provider error mid-stream, or a `read_timeout` cut gives the counts reported so far plus `ceil(characters / 4)` for what is missing, marked `metadata.tokens_estimated`.
+
+The full rules are in the README, [LLM usage](README.md#llm-usage-290).
+
 ## Rotating the Aforo API key
 
 Events are always delivered with the key they were buffered under; they never move to another key, tenant or endpoint. So rotate in this order:
@@ -495,6 +527,11 @@ See the full option table in [README.md](README.md#configuration). The three you
 | `The ingestor answered 401` (or 403 / 404) | Wrong or revoked `api_key`, a key without `usage-events:ingest`, or a wrong `aforo_endpoint` | Fix the setting. The newest 500 events refused under the old key stay with that key: they are delivered if it works again, and dropped after 72 hours. New events use the new setting. |
 | `Could not buffer an event: shared dict 'aforo_buffer' is full` | The ingestor has been failing for a while, or the dict is small for your traffic | Fix delivery first (see the other flush errors); raise `lua_shared_dict aforo_buffer` if it recurs with a healthy ingestor. |
 | `The ingestor rejected N of M event(s)` | Those events are invalid for Aforo (the log gives the reasons, e.g. an unknown metric) | Fix the metric mapping or the upstream header that produced them. They are not retried. |
+| No LLM usage events with `llm_usage_enabled` | The upstream answers compressed and `llm_usage_identity_encoding` is off (log: `was compressed, so its usage could not be read`), the answer is neither JSON nor `text/event-stream`, or the call had no customer identity (log: `Skipping LLM usage`) | Keep `llm_usage_identity_encoding` on, or have the upstream send `x-aforo-*-tokens` headers. Check the consumer / JWT as for any event. |
+| No LLM usage events from an OpenAI-compatible server | The answers carry no `"object": "chat.completion"` (or `chat.completion.chunk`), so they are not recognised as LLM answers | Have the server send the `object` field, or report its counts in `x-aforo-*-tokens` response headers. |
+| LLM calls to a self-hosted server go unbilled as duplicates | Its host is in `llm_trusted_response_id_hosts`, but the server reuses response ids | Take the host off the list: its events are then keyed by Kong's request id. |
+| LLM events marked `tokens_estimated_reason: no_usage` for OpenAI streams | The client streamed Chat Completions without `stream_options.include_usage`, so OpenAI sent no counts | Have the client set `"stream_options": {"include_usage": true}`. |
+| `The ingestor rejected N of M LLM usage event(s)` | A token metric is not in your catalog, or the event was invalid (the log gives the first reasons) | Create the `llm_*_metric` metrics in Aforo, or point the settings at existing ones. Not retried. |
 | Health-check requests show up as billed usage | Path not excluded | They shouldn't — `/health`, `/ready`, `/metrics` are excluded by default. Add yours to `exclude_paths`. |
 
 ## What this guide does NOT cover

@@ -5,7 +5,7 @@
  * The billing logic (the DataWeave scripts) is executed by
  * dataweave.test.cjs with the DataWeave CLI. This file checks everything
  * around it that a Mule runtime would otherwise be needed for:
- *   1. the package: pom (mule-policy, 3.4.0 = VERSION, public repositories
+ *   1. the package: pom (mule-policy, 3.5.0 = VERSION, public repositories
  *      only), mule-artifact.json, the policy definition (every MC3 property,
  *      defaults, the secret marked sensitive)
  *   2. the template agrees with the definition: every property is read
@@ -63,14 +63,14 @@ const MC3 = [
     'introspect-url', 'key-header',
     'identity-cache-ttl-s', 'identity-negative-ttl-s', 'identity-stale-ttl-s', 'identity-fail-open',
     'product-type', 'default-metric', 'metric-mappings', 'quantity-header', 'agent-id', 'trace-id-header',
-    'status-outcomes', 'exclude-paths', 'exclude-status-codes',
+    'status-outcomes', 'token-metrics', 'exclude-paths', 'exclude-status-codes',
     'quota-enabled', 'quota-check-url', 'quota-timeout-ms', 'quota-fail-open',
     'pending-max-entries', 'pending-ttl-s'
 ];
 
 // ── 1. Package ───────────────────────────────────────────────────────
 const VERSION = read('VERSION').trim();
-eq('VERSION', VERSION, '3.4.0');
+eq('VERSION', VERSION, '3.5.0');
 check('pom packaging is mule-policy', pom.indexOf('<packaging>mule-policy</packaging>') !== -1);
 eq('pom artifactId/version',
     (pom.match(/<artifactId>aforo-metering<\/artifactId>\s*<version>([^<]+)<\/version>/) || [])[1], VERSION);
@@ -475,8 +475,9 @@ check('delivery is bounded: 16 at once, pending-max-entries waiting',
         copy.indexOf("<when expression=\"#[(vars.aforoNowMs - vars.aforoEndMs) >= (vars.aforoCfg.pendingTtlS * 1000)]\">") > asyncAt &&
         copy.indexOf('USAGE MAY HAVE EXPIRED') > asyncAt && copy.indexOf("key=\"#['warn|pending-expired']\"") > asyncAt);
     check('idempotency keys are minted in the events script only (Rule #21)',
-        count(template, 'idempotencyKey: ') === 6 && count(template, 'idempotencyKey: 255,') === 2 &&
+        count(template, 'idempotencyKey: ') === 8 && count(template, 'idempotencyKey: 255,') === 2 &&
         count(template, 'idempotencyKey: requestId,') === 2 &&
+        count(template, 'idempotencyKey: requestId ++ ":tokens:" ++ t.tokenType,') === 2 &&
         count(template, 'idempotencyKey: "mcp:" ++ cfg.tenantId ++ ":" ++ requestId ++ ":" ++ ((i + 1) as String) ++ ":" ++ tool,') === 2);
 }
 check('the transient ingest error text matches the ingestor', template.indexOf('var TRANSIENT = "The event could not be stored"') !== -1);

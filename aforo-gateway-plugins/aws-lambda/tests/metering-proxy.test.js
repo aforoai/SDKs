@@ -30,6 +30,34 @@ const server = http.createServer((req, res) => {
                 'x-aforo-model': 'claude-haiku-4-5', 'x-aforo-model-provider': 'anthropic', 'x-aforo-session-end': 'true', 'x-custom': 'yes' });
             return res.end('plain text');
         }
+        if (mode === 'kong-headers') {
+            res.writeHead(200, { 'content-type': 'application/json', 'x-aforo-session-id': 'conv-7', 'x-aforo-trace-id': 'campaign-9',
+                'x-aforo-agent-id': 'writer-bot', 'x-aforo-quantity': '427', 'x-custom-session': 'cs-1' });
+            return res.end(JSON.stringify({ ok: true }));
+        }
+        if (mode === 'sse-anthropic') {
+            res.writeHead(200, { 'content-type': 'text/event-stream', 'x-aforo-session-id': 'conv-s' });
+            return res.end([
+                'event: message_start', 'data: {"type":"message_start","message":{"id":"m1","model":"us.amazon.nova-micro-v1:0","usage":{"input_tokens":31,"output_tokens":1}}}', '',
+                'event: content_block_delta', 'data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"SECRET-RESPONSE"}}', '',
+                'event: message_delta', 'data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":42}}', '',
+                'event: message_stop', 'data: {"type":"message_stop"}', '', ''].join('\n'));
+        }
+        if (mode === 'sse-openai') {
+            res.writeHead(200, { 'content-type': 'text/event-stream; charset=utf-8' });
+            return res.end([
+                'data: {"id":"c1","model":"gpt-4o-mini","choices":[{"delta":{"content":"hi"}}],"usage":null}', '',
+                'data: {"id":"c1","model":"gpt-4o-mini","choices":[],"usage":{"prompt_tokens":12,"completion_tokens":5,"total_tokens":17}}', '',
+                'data: [DONE]', '', ''].join('\n'));
+        }
+        if (mode === 'sse-none') {
+            res.writeHead(200, { 'content-type': 'text/event-stream' });
+            return res.end('data: {"jsonrpc":"2.0","id":1,"result":{"content":[]}}\n\n');
+        }
+        if (mode === 'nova-json') {
+            res.writeHead(200, { 'content-type': 'application/json' });
+            return res.end(JSON.stringify({ id: 'm2', model: 'us.amazon.nova-micro-v1:0', usage: { input_tokens: 47, output_tokens: 9 } }));
+        }
         if (mode === 'binary') {
             res.writeHead(200, { 'content-type': 'image/png' });
             return res.end(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x00, 0xff]));
@@ -62,7 +90,7 @@ function event(over = {}) {
         queryStringParameters: { a: '1' },
         multiValueQueryStringParameters: null,
         requestContext: {
-            requestId: 'req-123', stage: 'prod', resourcePath: '/{proxy+}', httpMethod: 'POST',
+            requestId: 'req-123', stage: 'prod', resourcePath: '/{proxy+}', httpMethod: 'POST', apiId: 'api-1',
             authorizer: { customerId: 'cust-1', keyId: 'key-1', subscriptionId: 'sub-1', agentId: '', principalId: 'cust-1' },
         },
         body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'search', arguments: { q: 'SECRET-BODY' }, _meta: { agent_id: 'agent-meta' } } }),
@@ -124,10 +152,11 @@ async function run() {
     assertEquals(rec.subscriptionId, 'sub-1', 'subscriptionId');
     assertEquals(rec.agentId, '', 'agentId empty (authorizer had none)');
     assertEquals(rec.requestHeaders['x-session-id'], 'sess-1', 'x-session-id lower-cased into requestHeaders');
-    assertEquals(rec.sessionId, 'sess-1', 'sessionId from request header');
+    assertEquals(rec.sessionId, undefined, "the client's x-session-id is not the session (2.9.0)");
+    assertEquals(rec.apiId, 'api-1', 'apiId recorded (agent of last resort)');
     assertEquals(rec.mcp.length, 1, 'one MCP entry');
     assertEquals(rec.mcp[0].toolName, 'search', 'toolName');
-    assertEquals(rec.mcp[0].agentId, 'agent-meta', '_meta.agent_id used when authorizer agentId empty');
+    assertEquals(rec.mcp[0].agentId, '', 'params._meta.agent_id is never recorded as the agent (2.9.0)');
     assertEquals(rec.tokens, undefined, 'no tokens for a JSON-RPC result');
     assert(!/SECRET|authorization|Bearer/i.test(lines[0]), 'no body, token or Authorization in the record');
 
@@ -195,15 +224,16 @@ async function run() {
     assertEquals(r.sessionBoundary, 'SESSION_END', 'x-session-end request header → SESSION_END');
     assertEquals(r.responseLength, 6, 'responseLength in bytes');
 
-    console.log('\nTest P8: upstream timeout → 502, recorded as 502');
+    console.log('\nTest P8: upstream timeout → 504, recorded as 504 with upstreamFailed');
     mode = 'slow';
     const origErr = console.error;
     console.error = () => {};
     ({ result, lines } = await capture(() => proxy.handler(event())));
     console.error = origErr;
-    assertEquals(result.statusCode, 502, '502 to client');
+    assertEquals(result.statusCode, 504, '504 to client (was 502, which aforo-metering records as ERROR)');
     assertEquals(lines.length, 1, 'still exactly one record');
-    assertEquals(JSON.parse(lines[0]).status, 502, 'record status 502');
+    assertEquals(JSON.parse(lines[0]).status, 504, 'record status 504 (aforo-metering: TIMEOUT)');
+    assertEquals(JSON.parse(lines[0]).upstreamFailed, 'timeout', 'record says the upstream never answered');
 
     console.log('\nTest P9: UPSTREAM_FORWARD_AUTH=true forwards Authorization');
     mode = 'json';
@@ -244,6 +274,98 @@ async function run() {
     console.error = origErr;
     assertEquals(result.statusCode, 502, 'function error → 502');
     assertEquals(JSON.parse(lines[0]).status, 502, 'recorded as 502');
+    assertEquals(JSON.parse(lines[0]).upstreamFailed, 'error', 'record says the upstream failed');
+    lp._setLambdaClient({ send: async () => { const e = new Error('Request aborted'); e.name = 'AbortError'; throw e; } }, FakeInvoke);
+    console.error = () => {};
+    ({ result, lines } = await capture(() => lp.handler(event())));
+    console.error = origErr;
+    assertEquals(result.statusCode, 504, 'Lambda invoke aborted by the timeout → 504 (live: was 502)');
+    assertEquals(JSON.parse(lines[0]).upstreamFailed, 'timeout', 'recorded as a timeout');
+
+    console.log('\nTest P11b (#22): AWS throttles the Lambda upstream -> 503 with Retry-After, not billed');
+    lp._setLambdaClient({ send: async () => {
+        const e = new Error('Rate Exceeded.'); e.name = 'TooManyRequestsException';
+        e.Reason = 'ReservedFunctionConcurrentInvocationLimitExceeded'; e.$metadata = { httpStatusCode: 429 }; throw e;
+    } }, FakeInvoke);
+    const origWarn = console.warn; const warned = []; console.warn = (...a) => warned.push(a.join(' '));
+    ({ result, lines } = await capture(() => lp.handler(event())));
+    console.warn = origWarn;
+    assertEquals(result.statusCode, 503, 'throttled -> 503 (live load test: was 502)');
+    assertEquals(result.headers['retry-after'], '1', 'Retry-After: 1');
+    r = JSON.parse(lines[0]);
+    assertEquals(r.status, 503, 'recorded as 503');
+    assertEquals(r.refused, 'upstream-throttled', 'record marked refused, so aforo-metering never bills it');
+    assertEquals(r.upstreamFailed, undefined, 'not an upstream failure');
+    assert(warned.some((w) => w.includes('ReservedFunctionConcurrentInvocationLimitExceeded')), 'log names the AWS reason');
+    lp._setLambdaClient({ send: async () => { const e = new Error('slow down'); e.$metadata = { httpStatusCode: 429 }; throw e; } }, FakeInvoke);
+    console.warn = () => {};
+    ({ result } = await capture(() => lp.handler(event())));
+    console.warn = origWarn;
+    assertEquals(result.statusCode, 503, 'any 429 from the Invoke API -> 503');
+
+    console.log('\nTest P12: the upstream reports with the Kong plugin headers (session, goal, agent, quantity)');
+    mode = 'kong-headers';
+    ({ lines } = await capture(() => proxy.handler(event({ path: '/v1/agent/chat', body: '{}' }))));
+    r = JSON.parse(lines[0]);
+    assertEquals(r.sessionId, 'conv-7', 'session from x-aforo-session-id');
+    assertEquals(r.traceId, 'campaign-9', 'goal from x-aforo-trace-id');
+    assertEquals(r.upstreamAgentId, 'writer-bot', 'agent from x-aforo-agent-id');
+    assertEquals(r.quantity, 427, 'quantity from x-aforo-quantity');
+    assertEquals(r.requestHeaders.traceparent, '00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01', 'client trace kept for correlation only');
+    const savedUpstream = { url: process.env.UPSTREAM_URL, fn: process.env.UPSTREAM_FUNCTION };
+    process.env.UPSTREAM_URL = `http://127.0.0.1:${server.address().port}/base/`;
+    delete process.env.UPSTREAM_FUNCTION;
+    process.env.UPSTREAM_SESSION_ID_HEADER = 'X-Custom-Session';
+    process.env.UPSTREAM_TRACE_ID_HEADER = '';
+    process.env.UPSTREAM_QUANTITY_HEADER = '';
+    delete require.cache[require.resolve('../metering-proxy')];
+    const named = require('../metering-proxy');
+    ({ lines } = await capture(() => named.handler(event({ path: '/v1/agent/chat', body: '{}' }))));
+    r = JSON.parse(lines[0]);
+    assertEquals(r.sessionId, 'cs-1', 'header names are configurable');
+    assertEquals(r.traceId, undefined, '"" turns the trace header off');
+    assertEquals(r.quantity, undefined, '"" turns the quantity header off');
+    delete process.env.UPSTREAM_SESSION_ID_HEADER;
+    delete process.env.UPSTREAM_TRACE_ID_HEADER;
+    delete process.env.UPSTREAM_QUANTITY_HEADER;
+    if (savedUpstream.url === undefined) delete process.env.UPSTREAM_URL; else process.env.UPSTREAM_URL = savedUpstream.url;
+    if (savedUpstream.fn !== undefined) process.env.UPSTREAM_FUNCTION = savedUpstream.fn;
+    delete require.cache[require.resolve('../metering-proxy')];
+    mode = 'json';
+
+    console.log('\nTest P13: streamed answers are billed (live: tokens of a stream were lost)');
+    mode = 'sse-anthropic';
+    ({ result, lines } = await capture(() => proxy.handler(event({ path: '/v1/messages', body: '{"stream":true}' }))));
+    r = JSON.parse(lines[0]);
+    assert(result.body.includes('message_stop'), 'the stream reaches the client unchanged');
+    assertEquals(r.tokens && r.tokens.input, 31, 'Anthropic stream: input from message_start');
+    assertEquals(r.tokens && r.tokens.output, 42, 'Anthropic stream: output from the last message_delta');
+    assertEquals(r.tokens && r.tokens.model, 'us.amazon.nova-micro-v1:0', 'model from message_start');
+    assertEquals(r.tokens && r.tokens.provider, 'amazon', 'provider from the model, not the body shape');
+    assertEquals(r.sessionId, 'conv-s', 'session still read');
+    assert(!lines[0].includes('SECRET-RESPONSE'), 'no response text in the record');
+    mode = 'sse-openai';
+    ({ lines } = await capture(() => proxy.handler(event({ path: '/v1/chat/completions', body: '{"stream":true}' }))));
+    r = JSON.parse(lines[0]);
+    assertEquals(r.tokens && r.tokens.input, 12, 'OpenAI stream: prompt_tokens from the usage chunk');
+    assertEquals(r.tokens && r.tokens.output, 5, 'OpenAI stream: completion_tokens');
+    assertEquals(r.tokens && r.tokens.provider, 'openai', 'OpenAI provider');
+    mode = 'sse-none';
+    ({ lines } = await capture(() => proxy.handler(event())));
+    assertEquals(JSON.parse(lines[0]).tokens, undefined, 'a stream without usage (MCP) has no tokens');
+
+    console.log('\nTest P14: the provider comes from the model name');
+    mode = 'nova-json';
+    ({ lines } = await capture(() => proxy.handler(event({ path: '/v1/messages', body: '{}' }))));
+    assertEquals(JSON.parse(lines[0]).tokens.provider, 'amazon', 'Nova with an Anthropic-shaped body → amazon (live: labelled anthropic)');
+    mode = 'anthropic';
+    ({ lines } = await capture(() => proxy.handler(event({ path: '/v1/messages', body: '{}' }))));
+    assertEquals(JSON.parse(lines[0]).tokens.provider, 'anthropic', 'claude-* → anthropic');
+    for (const [model, want] of [['gpt-4o', 'openai'], ['o3-mini', 'openai'], ['meta.llama3-70b', 'meta'], ['mistral-large', 'mistral'],
+        ['gemini-2.5-pro', 'google'], ['my-own-model', '']]) {
+        assertEquals(proxy.providerFromModel(model), want, `${model} → ${want || '(shape guess)'}`);
+    }
+    mode = 'json';
 
     console.log('\nTest P11: examples/demo-upstream.js behind the proxy');
     const demo = require('../examples/demo-upstream');

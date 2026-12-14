@@ -265,7 +265,10 @@ async function handlerTests() {
     assertEquals(m.buildUsageEvent(base, le).event.productType, 'AGENTIC_API', 'PRODUCT_TYPE trimmed and upper-cased');
     const call = (meta) => JSON.stringify({ jsonrpc: '2.0', method: 'tools/call', params: { name: 'search', _meta: meta } });
     const withAgent = m.buildUsageEvent({ ...base, method: 'POST', requestBody: call({ agent_id: 'a1' }) }, le).event;
-    assertEquals(withAgent.productType, 'MCP_SERVER', 'tools/call with agentId → MCP_SERVER');
+    assertEquals(withAgent.productType, 'AGENTIC_API', 'tools/call with only a body _meta.agent_id keeps PRODUCT_TYPE (client-chosen, 2.9.0)');
+    const withApi = m.buildUsageEvent({ ...base, method: 'POST', apiId: 'api1', requestBody: call({ agent_id: 'a1' }) }, le).event;
+    assertEquals(withApi.productType, 'MCP_SERVER', 'tools/call with a trusted agent (the API id) → MCP_SERVER');
+    assertEquals(withApi.agentId, 'api1', 'agent is the API, not the body _meta.agent_id');
     const noAgent = m.buildUsageEvent({ ...base, method: 'POST', requestBody: call({}) }, le).event;
     assertEquals(noAgent.productType, 'AGENTIC_API', 'tools/call without agentId keeps PRODUCT_TYPE');
     delete require.cache[require.resolve('../index')];
@@ -355,14 +358,18 @@ async function handlerTests() {
             'no customerId', 'a request header is never an identity');
     }
 
-    console.log('\nTest 17: traceparent → AGENTIC_API only when PRODUCT_TYPE is API');
+    console.log('\nTest 17: a client traceparent never sets the type or the goal (2.9.0)');
     {
         const traced = { ...entry, headers: { traceparent: '00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01' } };
         let m = reload({ PRODUCT_TYPE: undefined });
         const ev = m.buildUsageEvent(traced, le2).event;
-        assertEquals(ev.productType, 'AGENTIC_API', 'default PRODUCT_TYPE + traceparent → AGENTIC_API');
-        assertEquals(ev.traceId, '4bf92f3577b34da6a3ce929d0e0e4736', 'traceId top-level');
+        assertEquals(ev.productType, 'API', 'default PRODUCT_TYPE + client traceparent stays API');
+        assertEquals(ev.traceId, undefined, 'no traceId from the client');
         assertEquals(m.buildUsageEvent(entry, le2).event.productType, 'API', 'no trace → API');
+        m = reload({ PRODUCT_TYPE: 'AGENTIC_API' });
+        const ag = m.buildUsageEvent(traced, le2).event;
+        assertEquals(ag.productType, 'AGENTIC_API', 'AGENTIC_API is the operator setting');
+        assertEquals(ag.traceId, entry.requestId || `${le2.id}`, 'goal = this request when the upstream names none, not the client trace');
         m = reload({ PRODUCT_TYPE: 'partner_api' });
         assertEquals(m.buildUsageEvent(traced, le2).event.productType, 'PARTNER_API', 'an explicit non-API PRODUCT_TYPE is kept');
     }

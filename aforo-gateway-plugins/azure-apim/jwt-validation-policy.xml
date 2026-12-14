@@ -23,6 +23,15 @@
     aforo-jwt-issuer      — the iss of Aforo tokens: https://auth.aforo.ai.
                             An identifier, not a host: the discovery
                             document on org.aforo.ai names this issuer.
+    aforo-jwt-audience    — the aud the token must carry (2.5.0, G326):
+                            https://api.aforo.ai, which organization-service
+                            writes into every OAuth access token (setting
+                            AFORO_OAUTH_TOKEN_AUDIENCE). A token with another
+                            aud, or none, gets 401, so a token minted for
+                            another service of the same tenant is refused.
+                            The value must match exactly. Create it BEFORE
+                            importing 2.5.0: APIM refuses to save the
+                            fragment without it.
     aforo-org-service-url — org-service base URL reachable from APIM, no
                             trailing slash. Used for the jti revocation
                             check. Up to 2.0.x this was hardcoded to a
@@ -90,7 +99,7 @@
       by the discovery document's jwks_uri. APIM fetches and caches both; the
       cache is refreshed when a `kid` is not found (key rotation scenario).
 
-      clock-skew-seconds: 30s tolerance to handle slight server time drift.
+      clock-skew: 30 seconds of tolerance for clock drift between Aforo and APIM.
       require-expiration-time: enforces the `exp` claim.
       require-signed-tokens: rejects unsigned (alg=none) tokens.
     -->
@@ -100,19 +109,22 @@
         failed-validation-error-message="Unauthorized — invalid or missing Aforo JWT"
         require-expiration-time="true"
         require-signed-tokens="true"
-        clock-skew-seconds="30"
+        clock-skew="30"
         output-token-variable-name="aforo-jwt">
 
         <!-- Keys from the issuer's OpenID discovery document (jwks_uri) -->
         <openid-config url="{{aforo-openid-config-url}}" />
 
         <!-- Issuer validation -->
+        <audiences>
+            <audience>{{aforo-jwt-audience}}</audience>
+        </audiences>
         <issuers>
             <issuer>{{aforo-jwt-issuer}}</issuer>
         </issuers>
 
-        <!-- Optional: restrict to specific audiences if Aforo sets the aud claim -->
-        <!-- <audiences><audience>https://api.aforo.ai</audience></audiences> -->
+        <!-- Audience validation: required since 2.5.0 (G326). To accept more
+             than one audience, add further <audience> elements. -->
     </validate-jwt>
 
     <!--
@@ -132,7 +144,7 @@
         var header = context.Request.Headers.GetValueOrDefault("Authorization", "");
         var token = header.StartsWith("Bearer ", StringComparison.OrdinalIgnoreCase) ? header.Substring(7).Trim() : header.Trim();
         var parts = token.Split('.');
-        if (parts.Length != 3) return null;
+        if (parts.Length != 3) { return null; }
         var padded = parts[1].PadRight(parts[1].Length + (4 - parts[1].Length % 4) % 4, '=')
                              .Replace('-', '+').Replace('_', '/');
         try {
@@ -177,7 +189,7 @@
     <set-header name="X-Customer-Id" exists-action="override">
         <value>@{
             var payload = (Newtonsoft.Json.Linq.JObject)context.Variables["aforo-jwt-payload"];
-            if (payload == null) return "";
+            if (payload == null) { return ""; }
             return payload["customer_id"]?.ToString()
                 ?? payload["sub"]?.ToString()
                 ?? "";
@@ -198,9 +210,9 @@
     <set-header name="X-Scopes" exists-action="override">
         <value>@{
             var payload = (Newtonsoft.Json.Linq.JObject)context.Variables["aforo-jwt-payload"];
-            if (payload == null) return "";
+            if (payload == null) { return ""; }
             var scopes = payload["scopes"];
-            if (scopes == null) return "";
+            if (scopes == null) { return ""; }
             if (scopes.Type == Newtonsoft.Json.Linq.JTokenType.Array) {
                 return string.Join(" ", scopes.ToObject<string[]>());
             }

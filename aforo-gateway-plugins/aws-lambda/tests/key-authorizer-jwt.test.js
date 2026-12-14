@@ -11,11 +11,15 @@ const crypto = require('crypto');
 
 process.env.AFORO_TENANT_KEY = 'sk_live_tenant_test_key';
 process.env.AFORO_TENANT_ID = 'tenant-42';
+process.env.AFORO_JWT_AUDIENCE = 'https://api.aforo.ai';
+delete process.env.AFORO_JWT_AUDIENCE_CHECK_DISABLED;
+delete process.env.AFORO_JWT_AUDIENCE_ALLOW_MISSING;
 process.env.AFORO_JWKS_URL = 'https://jwks.test/.well-known/jwks.json';
 process.env.CACHE_TTL_MS = '60000';
 
 const ARN = 'arn:aws:execute-api:us-east-1:123456789012:abc123/prod/POST/mcp';
 const ISS = 'https://auth.aforo.ai';
+const AUD = 'https://api.aforo.ai';
 
 const { publicKey, privateKey } = crypto.generateKeyPairSync('rsa', { modulusLength: 2048 });
 const other = crypto.generateKeyPairSync('rsa', { modulusLength: 2048 });
@@ -39,7 +43,7 @@ function sign(claims, { kid = 'aforo-v1', alg = 'RS256', key = privateKey } = {}
 const now = () => Math.floor(Date.now() / 1000);
 function claims(over = {}) {
     return {
-        sub: 'cust-1', iss: ISS, iat: now(), exp: now() + 900, jti: crypto.randomUUID(),
+        sub: 'cust-1', iss: ISS, aud: AUD, iat: now(), exp: now() + 900, jti: crypto.randomUUID(),
         tenant_id: 'tenant-42', customer_id: 'cust-1', key_id: 'key-9', client_id: 'cl_1',
         offering_ids: ['off-1'], subscription_ids: ['sub-1'], scopes: 'usage:read', environment: 'LIVE',
         ...over,
@@ -152,6 +156,76 @@ async function run() {
     assert(e7 !== null && e7 !== 'Unauthorized', 'sk_ key without AFORO_TENANT_KEY → configuration error (unchanged)');
     const p7 = await jwtOnly.handler({ authorizationToken: `Bearer ${sign(claims())}`, methodArn: ARN });
     assertEquals(p7.context.authType, 'jwt', 'JWT path works without AFORO_TENANT_KEY');
+
+    // ── Audience (G326, 2.8.0) ──
+    // key-authorizer.js reads its configuration when it is loaded.
+    const withAud = (aud, allowMissing, checkDisabled) => {
+        delete require.cache[require.resolve('../key-authorizer')];
+        const set = (name, v) => { if (v === undefined) delete process.env[name]; else process.env[name] = v; };
+        set('AFORO_JWT_AUDIENCE', aud);
+        set('AFORO_JWT_AUDIENCE_ALLOW_MISSING', allowMissing);
+        set('AFORO_JWT_AUDIENCE_CHECK_DISABLED', checkDisabled);
+        const mod = require('../key-authorizer');
+        return async (c) => {
+            try {
+                const p = await mod.handler({ authorizationToken: `Bearer ${sign(c)}`, methodArn: ARN });
+                return p.policyDocument.Statement[0].Effect;
+            } catch (e) { return e.message; }
+        };
+    };
+    const noAud = () => claims({ aud: undefined });
+
+    console.log('\nTest J8: aud must name an accepted audience');
+    let verdict = withAud('https://api.smartai.com, https://api.aforo.ai');
+    assertEquals(await verdict(claims()), 'Allow', 'aud string names an accepted audience → Allow');
+    assertEquals(await verdict(claims({ aud: ['x', 'https://api.smartai.com'] })), 'Allow', 'aud array names one → Allow');
+    assertEquals(await verdict(claims({ aud: 'https://other.test' })), 'Unauthorized', 'wrong aud → refused');
+    assertEquals(await verdict(claims({ aud: ['a', 'b'] })), 'Unauthorized', 'wrong aud array → refused');
+    assertEquals(await verdict(claims({ aud: 'https://api.aforo.ai/v2' })), 'Unauthorized', 'aud must equal an audience, not start with one');
+    assertEquals(await verdict(noAud()), 'Unauthorized', 'no aud → refused');
+    assertEquals(await verdict(claims({ aud: null })), 'Unauthorized', 'aud: null → refused');
+    for (const [odd, what] of [[[], 'an empty array'], ['', 'an empty string'], [42, 'a number'], [{ a: 1 }, 'an object']]) {
+        assertEquals(await verdict(claims({ aud: odd })), 'Unauthorized', `aud that is ${what} → refused`);
+    }
+
+    console.log('\nTest J9: AFORO_JWT_AUDIENCE_ALLOW_MISSING');
+    verdict = withAud(AUD, 'true');
+    assertEquals(await verdict(noAud()), 'Allow', 'ALLOW_MISSING=true: no aud → Allow');
+    assertEquals(await verdict(claims({ aud: 'https://other.test' })), 'Unauthorized', 'ALLOW_MISSING=true: wrong aud → still refused');
+    assertEquals(await verdict(claims({ aud: [] })), 'Unauthorized', 'ALLOW_MISSING=true: an empty aud array is not "missing"');
+    verdict = withAud(AUD, 'yes');
+    assertEquals(await verdict(noAud()), 'Unauthorized', 'only the exact value "true" allows a missing aud');
+
+    console.log('\nTest J10: AFORO_JWT_AUDIENCE unset → every JWT refused; customer keys are not');
+    const audLog = [];
+    console.error = (...a) => audLog.push(a.join(' '));
+    verdict = withAud(undefined);
+    assertEquals(await verdict(claims()), 'Unauthorized', 'a token with the right aud is refused');
+    assertEquals(await verdict(noAud()), 'Unauthorized', 'a token without aud is refused');
+    verdict = withAud(' , ');
+    assertEquals(await verdict(claims()), 'Unauthorized', 'a value with no audience in it counts as unset');
+    verdict = withAud(undefined, 'true');
+    assertEquals(await verdict(noAud()), 'Unauthorized', 'ALLOW_MISSING alone does not replace the audience list');
+    console.error = origErr;
+    assert(audLog.some((l) => l.includes('AFORO_JWT_AUDIENCE is not set')), 'the log says what to set');
+    assert(!audLog.join('\n').includes('eyJ'), 'no token in that log');
+
+    console.log('\nTest J11: AFORO_JWT_AUDIENCE_CHECK_DISABLED');
+    const audWarn = [];
+    const origWarn = console.warn;
+    console.warn = (...a) => audWarn.push(a.join(' '));
+    verdict = withAud(undefined, undefined, 'true');
+    assertEquals(await verdict(claims({ aud: 'anything' })), 'Allow', 'CHECK_DISABLED=true: any aud → Allow');
+    assertEquals(await verdict(noAud()), 'Allow', 'CHECK_DISABLED=true: no aud → Allow');
+    console.warn = origWarn;
+    assertEquals(audWarn.filter((l) => l.includes('AFORO_JWT_AUDIENCE_CHECK_DISABLED=true')).length, 1, 'the opt-out is logged once per container');
+    console.error = () => {};
+    verdict = withAud(undefined, undefined, 'yes');
+    assertEquals(await verdict(claims()), 'Unauthorized', 'only the exact value "true" disables the check');
+    console.error = origErr;
+    verdict = withAud(AUD, undefined, 'true');
+    assertEquals(await verdict(claims({ aud: 'https://other.test' })), 'Unauthorized', 'CHECK_DISABLED does not switch off a configured audience');
+    assertEquals(await verdict(claims()), 'Allow', 'and the right aud still passes');
 }
 
 run().catch(err => { failed++; console.error('  FAIL: tests threw', err); })

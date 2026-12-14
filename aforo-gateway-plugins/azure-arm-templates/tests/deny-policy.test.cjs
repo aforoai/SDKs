@@ -56,6 +56,15 @@ check('forwarder: logger uses the APIM managed identity', byType('Microsoft.ApiM
 check('forwarder: namespace disables SAS keys', byType('Microsoft.EventHub/namespaces')[0].properties.disableLocalAuth === true);
 check('forwarder: two role assignments (APIM sends, Function receives)', byType('Microsoft.Authorization/roleAssignments').length === 2);
 check('forwarder: API key parameter is secure', fwd.parameters.aforoApiKey.type === 'securestring');
+check('forwarder: Node 22 (Linux Consumption gets nothing newer; 20 is out of support)',
+    byType('Microsoft.Web/sites')[0].properties.siteConfig.linuxFxVersion === 'Node|22');
+const fwdDir = path.join(__dirname, '..', '..', 'azure-apim', 'eventhub-forwarder');
+const fwdPkg = JSON.parse(fs.readFileSync(path.join(fwdDir, 'package.json'), 'utf8'));
+// The documented install is "npm ci", which needs a lockfile that matches package.json.
+const fwdLock = fs.existsSync(path.join(fwdDir, 'package-lock.json'))
+    ? JSON.parse(fs.readFileSync(path.join(fwdDir, 'package-lock.json'), 'utf8')) : { packages: { '': {} } };
+check('forwarder: package-lock.json matches package.json (npm ci)', fwdLock.packages[''].version === fwdPkg.version
+    && JSON.stringify(fwdLock.packages[''].dependencies) === JSON.stringify(fwdPkg.dependencies));
 const settings = byType('Microsoft.Web/sites')[0].properties.siteConfig.appSettings.map(function (s) { return s.name; });
 ['AFORO_EVENTHUB_CONNECTION__fullyQualifiedNamespace', 'AFORO_EVENTHUB_NAME', 'AFORO_EVENTHUB_CONSUMER_GROUP', 'AFORO_API_KEY', 'AFORO_INGEST_URL']
     .forEach(function (n) { check('forwarder: app setting ' + n, settings.indexOf(n) !== -1); });

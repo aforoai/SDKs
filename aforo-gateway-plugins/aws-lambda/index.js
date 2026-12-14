@@ -39,9 +39,18 @@
  *   PRODUCT_TYPE         — productType sent on every event (default "API";
  *                          trimmed + upper-cased, unknown values passed
  *                          through). MCP tools/call with both toolName and
- *                          agentId is sent as MCP_SERVER; with PRODUCT_TYPE
- *                          = API, a request carrying a valid W3C traceparent
- *                          (or x-trace-id) is sent as AGENTIC_API.
+ *                          agentId is sent as MCP_SERVER. The type is the
+ *                          operator's: a client's traceparent / x-trace-id
+ *                          no longer turns an API call into AGENTIC_API
+ *                          (2.9.0); set PRODUCT_TYPE=AGENTIC_API for that.
+ *                          An AGENTIC_API call's goal (traceId) is the
+ *                          upstream's trace header (proxy record traceId),
+ *                          else the request id: one request, one goal.
+ *   AGENT_ID             — AI_AGENT / MCP_SERVER: the agent when the caller's
+ *                          credential names none (a customer key) and the
+ *                          upstream sent no agent header. Without it the API
+ *                          (API Gateway apiId) is the agent, as Kong uses its
+ *                          service id. Never taken from the client.
  *   EXCLUDE_STATUS_CODES — Status codes that are NOT metered (default
  *                          "401,403,429"). A configured list replaces the
  *                          default; "" or "none" meters every status.
@@ -65,6 +74,36 @@
  *                          (input + output tokens) when the record carries
  *                          token usage (default "Tokens Consumed"; "" turns
  *                          the token event off).
+ *   SESSION_METRIC       — AI_AGENT only (2.9.0): metric billed once per
+ *                          conversation (e.g. "Agent Sessions"). Every call
+ *                          also sends a session event keyed by customer +
+ *                          agent + session, so Aforo keeps the first and drops
+ *                          the rest as duplicates. When DEFAULT_METRIC is the
+ *                          same name, no separate per-call event is sent.
+ *                          Empty (default): no session event.
+ *
+ * LLM token usage (2.10.0). A metering-proxy record that carries "llm" (the
+ * proxy's LLM_USAGE_ENABLED) becomes ONE compound event, POSTed to
+ * /api/v1/ingest/compound/batch, with one measurement per token type above
+ * zero in the order INPUT, OUTPUT, CACHE_READ, CACHE_WRITE, REASONING (the
+ * ingestor keys each measurement by correlationId:metricName:index, so the
+ * order is fixed). It replaces the TOKEN_METRIC event for that call; the
+ * call event itself is unchanged. Rules: aforo-metering-sdks
+ * contract/LLM-USAGE-SPEC.md.
+ *   LLM_TOKEN_METRICS    — metric per token type, "TYPE=Metric name" pairs
+ *                          separated by ";". Defaults: Agent Input Tokens,
+ *                          Agent Output Tokens, Agent Cache Read Tokens,
+ *                          Agent Cache Write Tokens, Agent Reasoning Tokens.
+ *   LLM_PRODUCT_TYPE     — productType on the compound event; default (and
+ *                          empty or "none") API. The ingestor needs one on
+ *                          every event: without it, it infers AGENTIC_API from
+ *                          the compound event's traceId and refuses the event.
+ *   AFORO_COMPOUND_ENDPOINT — compound batch URL; default AFORO_ENDPOINT's
+ *                          origin + /api/v1/ingest/compound/batch.
+ * A compound answer names each event (results[i]): retryable is resent with
+ * the same correlation id, and still failing after the in-handler retries
+ * makes the handler throw like any transient failure; success false and not
+ * retryable is dropped (EMF EventsRejected).
  *
  * Input lines: API Gateway access-log entries (JSON), and usage records
  * written by metering-proxy.js ({"aforoUsage":1,...}), which add what an
@@ -126,6 +165,39 @@ const PRODUCT_TYPE = normalizeProductType(process.env.PRODUCT_TYPE);
 const CUSTOMER_ID_SOURCE = normalizeCustomerIdSource(process.env.CUSTOMER_ID_SOURCE);
 const MCP_METRIC = (process.env.MCP_METRIC || '').trim();
 const TOKEN_METRIC = process.env.TOKEN_METRIC === undefined ? 'Tokens Consumed' : process.env.TOKEN_METRIC.trim();
+// AI_AGENT: the metric billed once per conversation (2.9.0). A gateway sees
+// calls, not conversations, so a session unit on DEFAULT_METRIC billed every
+// call as a session; this event is deduplicated per session instead.
+const SESSION_METRIC = (process.env.SESSION_METRIC || '').trim();
+// Operator config (trusted): the agent of AI_AGENT / MCP_SERVER events when
+// neither the credential nor the upstream names one. See trustedAgentId.
+const AGENT_ID = (process.env.AGENT_ID || '').trim();
+
+// ── LLM token usage (2.10.0): compound events from proxy records with "llm" ──
+const LLM_TOKEN_TYPES = Object.freeze(['INPUT', 'OUTPUT', 'CACHE_READ', 'CACHE_WRITE', 'REASONING']);
+const LLM_DEFAULT_METRICS = Object.freeze({
+    INPUT: 'Agent Input Tokens',
+    OUTPUT: 'Agent Output Tokens',
+    CACHE_READ: 'Agent Cache Read Tokens',
+    CACHE_WRITE: 'Agent Cache Write Tokens',
+    REASONING: 'Agent Reasoning Tokens',
+});
+// LLM_METRICS is set below MAX_METRIC_NAME_LENGTH, which it reads.
+// Empty or 'none' means the default, API (the one type with no required fields).
+const LLM_PRODUCT_TYPE = (process.env.LLM_PRODUCT_TYPE || '').trim().toUpperCase().replace(/^NONE$/, '') || 'API';
+const COMPOUND_ENDPOINT = compoundEndpoint(process.env.AFORO_COMPOUND_ENDPOINT, AFORO_ENDPOINT);
+// The ingestor takes at most 500 compound events per request.
+const MAX_COMPOUND_BATCH = 500;
+const LLM_CORRELATION_NAMESPACE = 'c8a3a2f4-4b8e-5d39-9a6b-0f6a3c1e7d52';
+// The provider a response id belongs to, by API: the same key an SDK
+// wrapper uses for the same response.
+const LLM_API_PROVIDERS = Object.freeze({
+    'openai.chat.completions': 'openai',
+    'openai.responses': 'openai',
+    'anthropic.messages': 'anthropic',
+    'gemini.generateContent': 'google',
+});
+const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 // Fields each productType must carry. An event missing them is rejected by
 // the ingestor, so it is skipped here instead. An AI_AGENT agentId comes only
@@ -148,6 +220,7 @@ const MAX_RETRY_AFTER_MS = 30000;
 
 const METRIC_MAPPINGS = parseMetricMappings(process.env.METRIC_MAPPINGS);
 const MAX_METRIC_NAME_LENGTH = 255;
+const LLM_METRICS = parseLlmTokenMetrics(process.env.LLM_TOKEN_METRICS);
 
 const EXCLUDE_PATHS = ['/health', '/ready', '/metrics', '/favicon.ico'];
 
@@ -336,7 +409,9 @@ function outcomeFromStatus(status, overrides = STATUS_OUTCOMES) {
 }
 
 /**
- * Detect AGENTIC_API from W3C trace context.
+ * The trace id in a client's W3C trace context. Kept for callers and tests;
+ * since 2.9.0 buildUsageEvent no longer uses it: neither a product type nor
+ * a billing trace (AGENTIC_API goal, AI_AGENT session) comes from the client.
  *
  * Per descriptor eventSchema.inferenceRule = HAS_TRACE (agentic_api.json),
  * a request with a resolvable trace id classifies as AGENTIC_API.
@@ -409,6 +484,162 @@ function resolveMcpMetricName(parsed, mappings = METRIC_MAPPINGS, mcpMetric = MC
 }
 
 /**
+ * The agent an AI_AGENT or MCP_SERVER event is billed to, from sources the
+ * client cannot touch, first found wins: the verified credential's agent_id
+ * (authorizer context), the upstream's agent RESPONSE header (proxy record),
+ * the operator's AGENT_ID, then the API itself (API Gateway apiId), as Kong
+ * falls back to its service id. '' when none. Never a client header or the
+ * JSON-RPC params._meta.agent_id: the ingestor keys per-agent rate limits by
+ * tenant + agentId, so a client-chosen id could spend another customer's
+ * agent limit (2.9.0; the header path was removed in 2.0.0 for the same reason).
+ */
+function trustedAgentId(parsed, configured = AGENT_ID) {
+    for (const v of [parsed.agentId, parsed.upstreamAgentId, configured, parsed.apiId]) {
+        if (v !== undefined && v !== null && String(v).trim() !== '') return String(v).trim();
+    }
+    return '';
+}
+
+/**
+ * LLM_TOKEN_METRICS: "TYPE=Metric name" pairs separated by ";" (e.g.
+ * "INPUT=LLM Input;OUTPUT=LLM Output"). A type not named keeps its default;
+ * an unknown type or an empty or over-long name is skipped with a warning.
+ */
+function parseLlmTokenMetrics(raw) {
+    const out = { ...LLM_DEFAULT_METRICS };
+    for (const part of String(raw || '').split(';')) {
+        const entry = part.trim();
+        if (!entry) continue;
+        const eq = entry.indexOf('=');
+        const type = eq > 0 ? entry.slice(0, eq).trim().toUpperCase() : '';
+        const name = eq > 0 ? entry.slice(eq + 1).trim() : '';
+        if (!LLM_TOKEN_TYPES.includes(type) || !name || name.length > MAX_METRIC_NAME_LENGTH) {
+            console.warn(`[aforo-metering] LLM_TOKEN_METRICS: ignoring invalid entry "${entry}"`);
+            continue;
+        }
+        out[type] = name;
+    }
+    return Object.freeze(out);
+}
+
+/** AFORO_COMPOUND_ENDPOINT, else AFORO_ENDPOINT's origin + the compound batch path; '' when neither is a URL. */
+function compoundEndpoint(explicit, ingestEndpoint) {
+    const set = String(explicit || '').trim();
+    if (set) return set;
+    try {
+        return `${new URL(String(ingestEndpoint || '').trim()).origin}/api/v1/ingest/compound/batch`;
+    } catch {
+        return '';
+    }
+}
+
+/** RFC 4122 version 5 (SHA-1, name-based) UUID; the same as llm-usage.js. */
+function uuidV5(name, namespace = LLM_CORRELATION_NAMESPACE) {
+    const ns = Buffer.from(namespace.replace(/-/g, ''), 'hex');
+    const hash = crypto.createHash('sha1').update(Buffer.concat([ns, Buffer.from(String(name), 'utf8')])).digest();
+    hash[6] = (hash[6] & 0x0f) | 0x50;
+    hash[8] = (hash[8] & 0x3f) | 0x80;
+    const h = hash.subarray(0, 16).toString('hex');
+    return `${h.slice(0, 8)}-${h.slice(8, 12)}-${h.slice(12, 16)}-${h.slice(16, 20)}-${h.slice(20)}`;
+}
+
+/** A proxy record's "llm" object, checked: counts as whole numbers, strings capped; null when it has no counts. */
+function normalizeLlmRecord(raw) {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw) || !raw.tokens || typeof raw.tokens !== 'object') return null;
+    const s = (v, max) => (typeof v === 'string' && v.trim() !== '' ? v.trim().slice(0, max) : '');
+    const tokens = {};
+    for (const t of LLM_TOKEN_TYPES) {
+        const n = Number(raw.tokens[t]);
+        if (Number.isFinite(n) && n > 0) tokens[t] = Math.floor(n);
+    }
+    const out = {
+        api: s(raw.api, 64),
+        provider: s(raw.provider, 64),
+        model: s(raw.model, 128),
+        responseId: s(raw.responseId, 128),
+        correlationId: s(raw.correlationId, 36),
+        // The proxy's decision: its upstream is a provider's own host (or one
+        // listed in LLM_TRUSTED_RESPONSE_ID_HOSTS), so the response id may
+        // key the event (spec section 5).
+        responseIdTrusted: raw.responseIdTrusted === true,
+        stream: raw.stream === true,
+        serviceTier: s(raw.serviceTier, 64),
+        tokens,
+        estimated: null,
+    };
+    const est = raw.estimated;
+    if (est && typeof est === 'object' && typeof est.reason === 'string' && est.reason.trim()) {
+        const types = Array.isArray(est.types) ? est.types.filter((t) => LLM_TOKEN_TYPES.includes(t)) : [];
+        out.estimated = { reason: est.reason.trim().slice(0, 32), types };
+    }
+    return out;
+}
+
+/**
+ * The compound event for a record's LLM token usage: { event } or
+ * { skip: reason }; null when the record has none. Built only from the log
+ * entry, so a redelivered payload rebuilds the same event (correlation id,
+ * occurredAt, measurement order).
+ */
+function buildLlmUsageEvent(parsed, logEvent) {
+    const llm = parsed && parsed.llm;
+    if (!llm) return null;
+    // The same call-level rules as the call event.
+    if (parsed.refused) return { skip: 'refused before the upstream' };
+    if (EXCLUDE_PATHS.some((p) => parsed.path && parsed.path.startsWith(p))) return { skip: 'excluded path' };
+    if (EXCLUDE_STATUS_CODES.includes(parsed.status)) return { skip: 'excluded status' };
+    if ((parsed.method || '').toUpperCase() === 'OPTIONS') return { skip: 'OPTIONS' };
+    const customerId = resolveCustomerId(parsed);
+    if (!customerId) return { skip: 'no customerId' };
+    if (customerId.length > MAX_CUSTOMER_ID_LENGTH) return { skip: 'customerId longer than 64 chars' };
+
+    const measurements = [];
+    for (const type of LLM_TOKEN_TYPES) {
+        const quantity = llm.tokens[type];
+        if (quantity > 0) measurements.push({ metricName: LLM_METRICS[type], quantity, unit: 'tokens', tokenType: type });
+    }
+    // A response whose counts are all zero sends no event.
+    if (measurements.length === 0) return { skip: 'all token counts zero' };
+
+    let correlationId = UUID_PATTERN.test(llm.correlationId) ? llm.correlationId.toLowerCase() : '';
+    if (!correlationId) {
+        // No usable id in the record: still stable across redelivery. The
+        // response id keys it only when the proxy trusted its upstream's ids;
+        // otherwise two calls to a server that reuses its ids would share one
+        // and the ingestor would drop the second as a duplicate.
+        const idProvider = LLM_API_PROVIDERS[llm.api] || llm.provider;
+        correlationId = llm.responseIdTrusted && idProvider && llm.responseId
+            ? uuidV5(`${idProvider}:${llm.responseId}`)
+            : uuidV5(`aforo-request:${parsed.requestId || logEvent.id}`);
+    }
+    const event = {
+        correlationId,
+        customerId,
+        occurredAt: new Date(logEvent.timestamp).toISOString(),
+    };
+    if (llm.model) event.model = llm.model;
+    if (llm.provider) event.provider = llm.provider;
+    event.productType = LLM_PRODUCT_TYPE;
+    // Only the metadata keys the spec names (section 1): no paths, no keys,
+    // never prompt or completion text.
+    const metadata = {};
+    if (llm.api) metadata.llm_api = llm.api;
+    if (llm.responseId) metadata.response_id = llm.responseId;
+    metadata.stream = llm.stream;
+    if (llm.serviceTier) metadata.service_tier = llm.serviceTier;
+    if (parsed.isProxyRecord && parsed.sessionId) metadata.session_id = fitId(parsed.sessionId, MAX_SESSION_ID_LENGTH);
+    if (parsed.isProxyRecord && parsed.traceId) metadata.trace_id = fitId(parsed.traceId, MAX_TRACE_ID_LENGTH);
+    if (llm.estimated) {
+        metadata.tokens_estimated = true;
+        metadata.tokens_estimated_reason = llm.estimated.reason;
+        if (llm.estimated.types.length) metadata.tokens_estimated_types = llm.estimated.types.join(',');
+    }
+    event.metadata = metadata;
+    event.measurements = measurements;
+    return { event };
+}
+
+/**
  * Build the usage events for a parsed log entry: { event, events } (event is
  * events[0]) or { skip: reason }. Usually one event; an MCP batch gives one
  * per tool call, and an AI_AGENT call with token usage adds a token event.
@@ -416,6 +647,9 @@ function resolveMcpMetricName(parsed, mappings = METRIC_MAPPINGS, mcpMetric = MC
  * log entry alone, so a redelivered log payload rebuilds identical events.
  */
 function buildUsageEvent(parsed, logEvent) {
+    // The proxy refused the call before the upstream (Aforo limit used up):
+    // never billed, whatever EXCLUDE_STATUS_CODES says.
+    if (parsed.refused) return { skip: 'refused before the upstream' };
     if (EXCLUDE_PATHS.some(p => parsed.path && parsed.path.startsWith(p))) return { skip: 'excluded path' };
     if (EXCLUDE_STATUS_CODES.includes(parsed.status)) return { skip: 'excluded status' };
 
@@ -436,10 +670,16 @@ function buildUsageEvent(parsed, logEvent) {
         xRequestId: headers['x-request-id'] ?? null,
     };
 
+    // The upstream's quantity RESPONSE header (proxy record) wins, as Kong's
+    // quantity_header: only the backend knows how many units a call was. Not
+    // for AI_AGENT, where it is the token count (the token event, below).
+    const upstreamQuantity = Number.isFinite(parsed.quantity) && parsed.quantity > 0
+        && PRODUCT_TYPE !== 'AI_AGENT' ? parsed.quantity : null;
     const usageEvent = {
         customerId,
         metricName: resolveMetricName(parsed),
-        quantity: QUANTITY_SOURCE === 'response_size' ? (parsed.responseLength || 0) : 1,
+        quantity: upstreamQuantity !== null ? upstreamQuantity
+            : (QUANTITY_SOURCE === 'response_size' ? (parsed.responseLength || 0) : 1),
         // requestId and the CloudWatch event id are both stable across Lambda
         // retries of the same log batch, so a re-sent event deduplicates.
         idempotencyKey: parsed.requestId || `${logEvent.id}`,
@@ -499,14 +739,23 @@ function buildUsageEvent(parsed, logEvent) {
             ev.metricName = mcpMetricName;
             ev.quantity = 1;
             ev.toolName = typeof call.toolName === 'string' ? call.toolName.slice(0, MAX_TOOL_NAME_LENGTH) : call.toolName;
-            // A verified agent id (authorizer) wins over params._meta.agent_id.
-            const agentId = parsed.agentId || call.agentId || null;
+            // Never params._meta.agent_id (client-chosen): see trustedAgentId.
+            const agentId = trustedAgentId(parsed) || null;
             ev.agentId = agentId && String(agentId).length <= MAX_AGENT_ID_LENGTH ? agentId : null;
             // MCP_SERVER requires toolName AND agentId: classify as MCP_SERVER
             // only when both are known, otherwise keep PRODUCT_TYPE rather
             // than send an event the ingestor must reject.
             if (ev.toolName && ev.agentId) ev.productType = 'MCP_SERVER';
+            // The MCP session, from the proxy record only (the upstream's
+            // session header, else its Mcp-Session-Id answer; 2.9.0). The
+            // ingestor tracks sessions and bills their duration by it. Longer
+            // than it takes: hashed, not dropped (Kong does the same).
+            if (parsed.isProxyRecord && parsed.sessionId) ev.sessionId = fitId(parsed.sessionId, MAX_SESSION_ID_LENGTH);
             ev.executionDurationMs = parsed.latency || 0;
+            // The tool's own outcome (proxy, 2.9.0): a tool that failed inside
+            // an HTTP 200 is ERROR / TIMEOUT, not SUCCESS. Only on a 2xx, as
+            // in the Kong plugin; any other status keeps its HTTP outcome.
+            if (call.status && parsed.status >= 200 && parsed.status < 300) ev.executionStatus = call.status;
             ev.idempotencyKey = legacyMcp
                 // FROZEN key shape (log data + the static tenant setting
                 // only). Changing it would double-bill retries in flight
@@ -518,49 +767,46 @@ function buildUsageEvent(parsed, logEvent) {
         });
     } else {
         candidates = [usageEvent];
-        // AGENTIC_API classification — only when a trace id is resolvable
-        // (descriptor eventSchema.inferenceRule = HAS_TRACE), MCP has not
-        // claimed the event, and the configured type is the baseline API: an
-        // operator who set PRODUCT_TYPE to anything else has already said what
-        // these calls are. traceId goes top-level (the ingestor reads
-        // descriptor requiredFields from the top level, not from metadata).
-        if (usageEvent.productType === 'API') {
-            const agenticTraceId = extractAgenticTraceId(trace);
-            if (agenticTraceId) {
-                usageEvent.productType = 'AGENTIC_API';
-                usageEvent.traceId = agenticTraceId.slice(0, MAX_TRACE_ID_LENGTH);
-            }
+        // AGENTIC_API: the type is the operator's (PRODUCT_TYPE), never
+        // inferred from a client's traceparent / x-trace-id (until 2.8.0 a
+        // client could turn any API call into AGENTIC_API this way). Aforo
+        // folds every event of a (tenant, traceId) into one goal, so the trace
+        // is billing identity and comes only from what the client cannot
+        // touch: the upstream's trace RESPONSE header (proxy record), else
+        // this request alone (Kong: trace_id_header, else its request id).
+        // The client's trace headers still travel in event.trace, for
+        // correlation. traceId goes top-level (the ingestor reads descriptor
+        // requiredFields from the top level, not from metadata).
+        if (usageEvent.productType === 'AGENTIC_API') {
+            usageEvent.traceId = fitId(parsed.traceId || parsed.requestId || `${logEvent.id}`, MAX_TRACE_ID_LENGTH);
         }
     }
 
     // Outcome for OUTCOME_BASED pricing — every event path (standard API,
     // AGENTIC_API, AI_AGENT, MCP). Omitted when the status is not
-    // determinable. A JSON-RPC `error` inside a 2xx is not detected.
+    // determinable. An MCP tool call whose outcome the proxy read from the
+    // JSON-RPC answer already has it (above), and keeps it.
     const executionStatus = outcomeFromStatus(parsed.status);
 
     const events = [];
     for (const ev of candidates) {
-        if (executionStatus) ev.executionStatus = executionStatus;
+        if (executionStatus && !ev.executionStatus) ev.executionStatus = executionStatus;
 
         if (ev.productType === 'AI_AGENT') {
-            // agentId ONLY from the authorizer context (a verified
-            // credential), never from a client header.
-            const agentId = parsed.agentId || '';
-            if (!agentId) return { skip: 'productType AI_AGENT missing agentId (authorizer context agentId)' };
+            // agentId only from sources the client cannot touch (trustedAgentId).
+            const agentId = trustedAgentId(parsed);
+            if (!agentId) return { skip: 'productType AI_AGENT missing agentId (authorizer, upstream header, AGENT_ID or apiId)' };
             if (agentId.length > MAX_AGENT_ID_LENGTH) return { skip: 'agentId longer than 36 chars' };
             ev.agentId = agentId;
-            const sessionId = parsed.sessionId || parsed.requestId || '';
-            if (sessionId) ev.sessionId = fitId(sessionId, MAX_SESSION_ID_LENGTH);
-            const traceId = extractAgenticTraceId(trace);
-            if (traceId) {
-                ev.traceId = traceId.slice(0, MAX_TRACE_ID_LENGTH);
-            } else if (sessionId) {
-                // The ingestor builds agentic_sessions only from events with a
-                // traceId. Without a client trace, derive a stable one from the
-                // verified customer + agent and the session, so every call of a
-                // session aggregates into one session row (the SDK does the same).
-                ev.traceId = sessionTraceId(parsed.customerId, agentId, sessionId);
-            }
+            // The session is the upstream's (proxy record), else this request.
+            const sessionId = parsed.sessionId || parsed.requestId || `${logEvent.id}`;
+            ev.sessionId = fitId(sessionId, MAX_SESSION_ID_LENGTH);
+            // The ingestor folds usage into a session by tenant + traceId. A
+            // client's traceparent here let a caller pick, or join, the session
+            // its calls were counted in, another customer's included. The trace
+            // is derived from the customer + agent + session instead, so every
+            // call of a session aggregates into one row and no one else's.
+            ev.traceId = sessionTraceId(customerId, agentId, sessionId);
             if (parsed.sessionBoundary === 'SESSION_END') ev.sessionBoundary = 'SESSION_END';
         }
 
@@ -586,22 +832,42 @@ function buildUsageEvent(parsed, logEvent) {
     }
 
     // AI_AGENT token event: one per call (input + output tokens) when the
-    // record carries token usage and TOKEN_METRIC is configured.
+    // record carries token usage and TOKEN_METRIC is configured. Without a
+    // split, the upstream's quantity header (Kong's X-Aforo-Quantity) is the
+    // token count, so the same backend is billed the same on Kong and AWS.
     const callEvent = events[0];
-    const tokens = parsed.tokens;
-    if (callEvent && callEvent.productType === 'AI_AGENT' && TOKEN_METRIC && tokens && typeof tokens === 'object') {
-        const input = positiveCount(tokens.input);
-        const output = positiveCount(tokens.output);
-        if (input + output > 0) {
+    // A record with LLM usage (2.10.0) bills its tokens in one compound event
+    // (buildLlmUsageEvent) instead: never both.
+    const tokens = !parsed.llm && parsed.tokens && typeof parsed.tokens === 'object' ? parsed.tokens : null;
+    const headerTokens = !parsed.llm && !tokens && Number.isFinite(parsed.quantity) && parsed.quantity > 0
+        ? Math.floor(parsed.quantity) : 0;
+    if (callEvent && callEvent.productType === 'AI_AGENT' && TOKEN_METRIC && (tokens || headerTokens > 0)) {
+        const input = tokens ? positiveCount(tokens.input) : 0;
+        const output = tokens ? positiveCount(tokens.output) : 0;
+        const total = tokens ? input + output : headerTokens;
+        if (total > 0) {
             const tokenEvent = {
                 ...callEvent,
                 metricName: TOKEN_METRIC,
-                quantity: input + output,
+                quantity: total,
                 idempotencyKey: `${parsed.requestId || logEvent.id}:tokens`,
-                metadata: { ...(callEvent.metadata || {}), input_tokens: input, output_tokens: output },
+                metadata: tokens
+                    ? { ...(callEvent.metadata || {}), input_tokens: input, output_tokens: output }
+                    : { ...(callEvent.metadata || {}) },
             };
-            if (tokens.model) tokenEvent.metadata.model_name = String(tokens.model);
-            if (tokens.provider) tokenEvent.metadata.model_provider = String(tokens.provider);
+            // The usage-ingestor's own fields (model, provider): the Provider
+            // column, summary/by-model and COGS read them. Its metadata
+            // fallback reads model_name but not model_provider, so the
+            // provider reached Aforo only as metadata. The metadata keys stay
+            // for metric filters that already use them.
+            if (tokens && tokens.model) {
+                tokenEvent.model = String(tokens.model);
+                tokenEvent.metadata.model_name = tokenEvent.model;
+            }
+            if (tokens && tokens.provider) {
+                tokenEvent.provider = String(tokens.provider);
+                tokenEvent.metadata.model_provider = tokenEvent.provider;
+            }
             // The token event is sent after the call event, so it carries the
             // session boundary: closing on the call event would leave this
             // call's tokens to a session that has already ended.
@@ -610,6 +876,47 @@ function buildUsageEvent(parsed, logEvent) {
                 tokenEvent.sessionBoundary = 'SESSION_END';
             }
             events.push(tokenEvent);
+        }
+    }
+
+    // AI_AGENT session event (2.9.0): SESSION_METRIC, quantity 1, once per
+    // conversation. Its idempotency key is the session's (customer + agent +
+    // session, the derived traceId), so every call of a conversation sends
+    // the same key and Aforo keeps only the first: the ingestor's unique
+    // index on (tenant, idempotency key) refuses the rest, and counters,
+    // quotas and revenue skip a refused duplicate. Without an upstream
+    // session each call is its own session, so each call is one session.
+    // It never carries SESSION_END: a later call's duplicate is dropped, so
+    // the end rides on the token event or the separate call event.
+    // A call the upstream never answered (proxy 502/504) has no session of
+    // its own: its "session" would be the request id, a session that never
+    // happened. It counts none; when the call event IS the session event it
+    // is dropped too, and the call alone is not billed as a session.
+    if (callEvent && callEvent.productType === 'AI_AGENT' && SESSION_METRIC && parsed.upstreamFailed) {
+        if (callEvent.metricName === SESSION_METRIC) {
+            events.shift();
+            if (events.length === 0) return { skip: 'upstream never answered: no AI-agent session to count' };
+        }
+        return { event: events[0], events };
+    }
+    if (callEvent && callEvent.productType === 'AI_AGENT' && SESSION_METRIC
+        && SESSION_METRIC.length <= MAX_METRIC_NAME_LENGTH && callEvent.traceId) {
+        const sessionEvent = {
+            ...callEvent,
+            metricName: SESSION_METRIC,
+            quantity: 1,
+            idempotencyKey: `session:${callEvent.traceId}`,
+            metadata: callEvent.metadata ? { ...callEvent.metadata } : callEvent.metadata,
+        };
+        delete sessionEvent.sessionBoundary;
+        if (callEvent.metricName === SESSION_METRIC) {
+            // DEFAULT_METRIC is the session unit: the call event IS the
+            // session event. A SESSION_END still on it moves to the token
+            // event when there is one; otherwise it is lost (documented).
+            if (callEvent.sessionBoundary && events.length > 1) events[1].sessionBoundary = 'SESSION_END';
+            events[0] = sessionEvent;
+        } else {
+            events.push(sessionEvent);
         }
     }
 
@@ -650,10 +957,20 @@ async function handler(event, context) {
     console.log(`Processing ${logEvents.length} log events from ${logData.logGroup}`);
 
     const usageEvents = [];
+    // LLM token usage (2.10.0): compound events, sent to the compound endpoint.
+    const compoundEvents = [];
     const skipped = {};
     for (const logEvent of logEvents) {
         const parsed = parseAccessLog(logEvent.message);
         if (!parsed) { skipped['unparseable'] = (skipped['unparseable'] || 0) + 1; continue; }
+        // Independent of the call event: a call-event setting that drops the
+        // call (metric name, productType fields) does not lose the tokens.
+        const llm = buildLlmUsageEvent(parsed, logEvent);
+        if (llm && llm.skip) {
+            skipped[`llm ${llm.skip}`] = (skipped[`llm ${llm.skip}`] || 0) + 1;
+        } else if (llm) {
+            compoundEvents.push(llm.event);
+        }
         const result = buildUsageEvent(parsed, logEvent);
         if (result.skip) {
             skipped[result.skip] = (skipped[result.skip] || 0) + 1;
@@ -677,7 +994,7 @@ async function handler(event, context) {
     }
     if (Object.keys(skipped).length > 0) console.log(`Skipped: ${JSON.stringify(skipped)}`);
 
-    if (usageEvents.length === 0) {
+    if (usageEvents.length === 0 && compoundEvents.length === 0) {
         console.log('No usage events after filtering');
         return { statusCode: 200, body: 'No events after filtering' };
     }
@@ -691,10 +1008,16 @@ async function handler(event, context) {
     }
     const apiKey = await AFORO_API_KEY.get();
 
+    // Each batch: { compound, events }. Usage events go to AFORO_ENDPOINT,
+    // compound events (LLM token usage) to the compound batch endpoint.
     const batches = [];
     for (let i = 0; i < usageEvents.length; i += FLUSH_COUNT) {
-        batches.push(usageEvents.slice(i, i + FLUSH_COUNT));
+        batches.push({ compound: false, events: usageEvents.slice(i, i + FLUSH_COUNT) });
     }
+    for (let i = 0; i < compoundEvents.length; i += MAX_COMPOUND_BATCH) {
+        batches.push({ compound: true, events: compoundEvents.slice(i, i + MAX_COMPOUND_BATCH) });
+    }
+    const send = (b, key) => (b.compound ? sendCompoundToAforo(b.events, deadline, key) : sendToAforo(b.events, deadline, key));
 
     // All batches share one deadline and are sent concurrently, so a slow or
     // failing batch cannot consume the time the later ones needed.
@@ -702,7 +1025,7 @@ async function handler(event, context) {
         ? context.getRemainingTimeInMillis() : 30000;
     const deadline = Date.now() + remaining - DEADLINE_SAFETY_MS;
 
-    const results = await Promise.all(batches.map(b => sendToAforo(b, deadline, apiKey)));
+    const results = await Promise.all(batches.map((b) => send(b, apiKey)));
 
     // 401/403: the key was refused. The usual cause is a rotated key still
     // cached in this container (aws-secret.js keeps it 5 min). Reread the
@@ -731,7 +1054,7 @@ async function handler(event, context) {
         }
         if (fresh && fresh !== apiKey) {
             console.warn(`Aforo refused the cached key; the secret holds a new one. Resending ${refusedIdx.length} batch(es).`);
-            const again = await Promise.all(refusedIdx.map((i) => sendToAforo(batches[i], deadline, fresh)));
+            const again = await Promise.all(refusedIdx.map((i) => send(batches[i], fresh)));
             again.forEach((r, n) => { results[refusedIdx[n]] = r; });
         } else if (fresh === apiKey) {
             console.error('Aforo refused the key, and the secret still holds the same key. Check the secret ' +
@@ -743,7 +1066,7 @@ async function handler(event, context) {
     let dropped = 0;
     let transient = 0;
     results.forEach((r, i) => {
-        const size = batches[i].length;
+        const size = batches[i].events.length;
         if (r.outcome === 'sent') {
             const rejected = Math.min(size, r.rejectedEvents || 0);
             totalSent += size - rejected;
@@ -751,23 +1074,31 @@ async function handler(event, context) {
         } else if (r.outcome === 'rejected') {
             dropped += size;
         } else {
-            // 'failed' and 'unauthorized' (still refused after a reread).
-            transient += size;
+            // 'failed' and 'unauthorized' (still refused after a reread). A
+            // compound batch says how many of its events were still pending
+            // (the rest were stored or rejected one by one).
+            const pending = Number.isInteger(r.failedEvents) ? Math.min(size, r.failedEvents) : size;
+            const rejected = Math.min(size - pending, r.rejectedEvents || 0);
+            transient += pending;
+            dropped += rejected;
+            totalSent += size - pending - rejected;
         }
     });
 
-    console.log(`Sent ${totalSent}/${usageEvents.length} events to Aforo`);
+    const totalEvents = usageEvents.length + compoundEvents.length;
+    console.log(`Sent ${totalSent}/${totalEvents} events to Aforo` +
+        (compoundEvents.length ? ` (${compoundEvents.length} compound LLM usage event(s))` : ''));
 
     if (dropped > 0) {
         // Permanent rejection: the ingestor judged these bytes and said no, so
         // a redelivery would be rejected again. Counted, never retried.
-        emitMetric('EventsRejected', dropped, usageEvents.length);
+        emitMetric('EventsRejected', dropped, totalEvents);
     }
 
     if (transient > 0) {
         // Emit the failure metric BEFORE throwing so every failed invocation
         // is alarmable, not just the terminal one.
-        emitMetric('EventsFailedToSend', transient, usageEvents.length);
+        emitMetric('EventsFailedToSend', transient, totalEvents);
 
         // SAFETY BASIS for throwing: every idempotencyKey is derived purely
         // from CloudWatch log DATA — `parsed.requestId || logEvent.id` for
@@ -777,14 +1108,17 @@ async function handler(event, context) {
         // IDENTICAL awslogs payload, so the rebuilt events carry
         // byte-identical keys and the ingest layer dedups them — a redelivery
         // (including batches that already landed in this invocation) CANNOT
-        // double-bill.
+        // double-bill. A compound LLM usage event's correlationId is written
+        // into the proxy record (from the provider's response id), and the
+        // ingestor keys each measurement by correlationId:metricName:index,
+        // so it is just as stable.
         //
         // Returning 200 here would tell Lambda "success" and turn a
         // recoverable ingest blip into permanent silent loss. Throwing hands
         // the events back to the async retry (and, when retries exhaust, to
         // the OnFailure destination configured in template.yaml).
         throw new Error(
-            `Aforo ingest failed for ${transient}/${usageEvents.length} events after in-handler retries ` +
+            `Aforo ingest failed for ${transient}/${totalEvents} events after in-handler retries ` +
             '(transient failure) — throwing so Lambda redelivers (dedup-safe: idempotency keys are stable across redelivery)'
         );
     }
@@ -862,7 +1196,13 @@ function normalizeMcp(mcp) {
     const list = Array.isArray(mcp) ? mcp : (mcp && typeof mcp === 'object' ? [mcp] : []);
     return list
         .filter((m) => m && typeof m.toolName === 'string' && m.toolName.trim())
-        .map((m) => ({ toolName: m.toolName.trim(), agentId: cleanContextValue(m.agentId) || null }));
+        .map((m) => {
+            const call = { toolName: m.toolName.trim(), agentId: cleanContextValue(m.agentId) || null };
+            // The tool's own outcome from the proxy (2.9.0), when it is one of ours.
+            const status = typeof m.status === 'string' ? m.status.trim().toUpperCase() : '';
+            if (OUTCOME_STATUSES.has(status)) call.status = status;
+            return call;
+        });
 }
 
 function parseAccessLog(message) {
@@ -905,6 +1245,21 @@ function parseAccessLog(message) {
             sessionBoundary: boundary === 'SESSION_END' ? 'SESSION_END' : '',
             mcp: normalizeMcp(json.mcp),
             tokens: json.tokens && typeof json.tokens === 'object' ? json.tokens : null,
+            // Written by metering-proxy.js from the upstream's RESPONSE headers
+            // (never the client's), so only a proxy record carries them.
+            traceId: isProxyRecord ? cleanContextValue(json.traceId) : '',
+            upstreamAgentId: isProxyRecord ? cleanContextValue(json.upstreamAgentId) : '',
+            quantity: isProxyRecord ? positiveNumber(json.quantity) : null,
+            // Set by the proxy on a call it refused (pre-flight 429): never billed.
+            refused: isProxyRecord && typeof json.refused === 'string' ? json.refused.trim() : '',
+            // Set by the proxy when it answered 502/504 itself (the upstream
+            // never answered): no session is known, so none is counted.
+            upstreamFailed: isProxyRecord && (json.upstreamFailed === 'timeout' || json.upstreamFailed === 'error') ? json.upstreamFailed : '',
+            // $context.apiId (or the proxy's requestContext.apiId): the agent of
+            // last resort, as Kong uses its service id.
+            apiId: cleanContextValue(json.apiId),
+            // LLM token usage (2.10.0): written by the proxy only.
+            llm: isProxyRecord ? normalizeLlmRecord(json.llm) : null,
         };
     }
 
@@ -934,10 +1289,24 @@ function parseAccessLog(message) {
             sessionBoundary: '',
             mcp: [],
             tokens: null,
+            traceId: '',
+            upstreamAgentId: '',
+            quantity: null,
+            refused: '',
+            upstreamFailed: '',
+            apiId: '',
+            llm: null,
         };
     }
 
     return null;
+}
+
+/** A finite number > 0, else null (a quantity the ingestor would accept). */
+function positiveNumber(v) {
+    if (v === undefined || v === null || v === '') return null;
+    const n = Number(v);
+    return Number.isFinite(n) && n > 0 ? n : null;
 }
 
 function cleanContextValue(v) {
@@ -996,7 +1365,8 @@ function countRejectedEvents(resBody, events) {
     if (failed > 0) {
         const detail = errors.slice(0, 10).map((e) => {
             const ev = events[e && e.index];
-            return `#${e && e.index}${ev ? ` (${ev.metricName})` : ''}: ${e && e.message}`;
+            const label = ev ? (ev.metricName || ev.correlationId) : '';
+            return `#${e && e.index}${label ? ` (${label})` : ''}: ${e && e.message}`;
         }).join('; ');
         console.error(`Aforo accepted the batch but rejected ${failed} event(s) — dropped. ${detail}`);
     }
@@ -1060,6 +1430,106 @@ async function sendToAforo(events, deadline, apiKey) {
     console.error(`Batch of ${events.length} event(s) not delivered (transient failure or Lambda deadline) — ` +
         'the invocation will be redelivered');
     return { outcome: 'failed' };
+}
+
+/**
+ * A compound batch answer, per event (aforo-metering-sdks
+ * contract/TRANSPORT-SPEC.md "Compound batches"): results[i] answers
+ * events[i]. retryable → resend (same correlation id; the ingestor dedupes
+ * the measurements it already stored); success false and not retryable →
+ * rejected; otherwise done. Returns { retry: [events], rejected } or null
+ * when results is missing or has the wrong length (then the batch rules
+ * apply). The top-level failed counts compound events, so it is not read.
+ */
+function compoundResults(resBody, events) {
+    let data;
+    try {
+        const json = JSON.parse(resBody);
+        data = json && typeof json === 'object' && json.data && typeof json.data === 'object' ? json.data : json;
+    } catch {
+        return null;
+    }
+    const results = data && typeof data === 'object' && Array.isArray(data.results) ? data.results : null;
+    if (!results || results.length !== events.length) return null;
+    const retry = [];
+    let rejected = 0;
+    const details = [];
+    results.forEach((r, i) => {
+        const entry = r && typeof r === 'object' ? r : {};
+        if (entry.retryable === true) {
+            retry.push(events[i]);
+        } else if (entry.success === false) {
+            rejected++;
+            if (details.length < 10) {
+                const errs = Array.isArray(entry.errors) ? entry.errors.map(String).join('; ') : '';
+                details.push(`${events[i].correlationId}: ${errs || 'rejected'}`);
+            }
+        }
+    });
+    if (rejected > 0) console.error(`Aforo rejected ${rejected} compound event(s) — dropped. ${details.join(' | ')}`);
+    return { retry, rejected };
+}
+
+/**
+ * Send one batch of compound events to COMPOUND_ENDPOINT. Resolves like
+ * sendToAforo, plus rejectedEvents (rejected one by one) and failedEvents
+ * (still retryable when the attempts or the deadline ran out). Only the
+ * events the ingestor marked retryable are resent; each request body is the
+ * events unchanged, so their correlation ids are the same every time.
+ */
+async function sendCompoundToAforo(events, deadline, apiKey) {
+    let pending = events;
+    let rejected = 0;
+    let retryAfterMs = null;
+    if (!COMPOUND_ENDPOINT) {
+        console.error('No compound endpoint: AFORO_ENDPOINT is not a URL and AFORO_COMPOUND_ENDPOINT is not set ' +
+            `— ${events.length} LLM usage event(s) not delivered`);
+        return { outcome: 'failed', rejectedEvents: 0, failedEvents: events.length };
+    }
+    for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
+        const timeLeft = deadline - Date.now();
+        if (timeLeft <= 0) break;
+        try {
+            const res = await doPost(COMPOUND_ENDPOINT, JSON.stringify({ events: pending }), Math.min(REQUEST_TIMEOUT_MS, timeLeft), apiKey);
+            if (res.status >= 200 && res.status < 300) {
+                const verdict = compoundResults(res.body, pending);
+                if (!verdict) {
+                    // No per-event answer: the batch rules (errors[] by index).
+                    rejected += countRejectedEvents(res.body, pending);
+                    return { outcome: 'sent', rejectedEvents: rejected };
+                }
+                rejected += verdict.rejected;
+                if (verdict.retry.length === 0) return { outcome: 'sent', rejectedEvents: rejected };
+                console.warn(`Aforo asked to retry ${verdict.retry.length} compound event(s) — attempt ${attempt}/${MAX_ATTEMPTS}`);
+                pending = verdict.retry;
+                retryAfterMs = null;
+            } else if (res.status === 401 || res.status === 403) {
+                console.error(`Aforo refused the API key with ${res.status} for a batch of ${pending.length} compound event(s). ` +
+                    `Response: ${String(res.body || '').slice(0, 300)}`);
+                return { outcome: 'unauthorized' };
+            } else if (isPermanentRejection(res.status)) {
+                console.error(`Aforo rejected the compound batch with ${res.status} — dropping ${pending.length} event(s). ` +
+                    `Response: ${String(res.body || '').slice(0, 500)}`);
+                if (pending === events) return { outcome: 'rejected' };
+                return { outcome: 'sent', rejectedEvents: rejected + pending.length };
+            } else {
+                console.warn(`Aforo returned ${res.status} for a compound batch — attempt ${attempt}/${MAX_ATTEMPTS}`);
+                retryAfterMs = res.status === 429 ? parseRetryAfter(res.headers && res.headers['retry-after']) : null;
+            }
+        } catch (err) {
+            console.warn(`Compound request failed — attempt ${attempt}/${MAX_ATTEMPTS}: ${err.message}`);
+            retryAfterMs = null;
+        }
+        if (attempt < MAX_ATTEMPTS) {
+            if (retryAfterMs !== null && retryAfterMs > MAX_RETRY_AFTER_MS) break;
+            const backoff = retryAfterMs !== null ? retryAfterMs : Math.pow(2, attempt - 1) * 1000;
+            if (Date.now() + backoff >= deadline) break;
+            await sleep(backoff);
+        }
+    }
+    console.error(`${pending.length} compound event(s) not delivered (transient failure or Lambda deadline) — ` +
+        'the invocation will be redelivered');
+    return { outcome: 'failed', rejectedEvents: rejected, failedEvents: pending.length };
 }
 
 /** Retry-After in delta-seconds or HTTP-date form → ms, or null. */
@@ -1134,9 +1604,18 @@ module.exports = {
     normalizeProductType,
     normalizeCustomerIdSource,
     extractAgenticTraceId,
+    trustedAgentId,
     outcomeFromStatus,
     parseStatusOutcomes,
     parseStatusCodeList,
+    buildLlmUsageEvent,
+    normalizeLlmRecord,
+    parseLlmTokenMetrics,
+    compoundEndpoint,
+    compoundResults,
+    uuidV5,
     FLUSH_COUNT,
     FORCED_KEY_REFRESH_MIN_MS,
+    COMPOUND_ENDPOINT,
+    LLM_METRICS,
 };

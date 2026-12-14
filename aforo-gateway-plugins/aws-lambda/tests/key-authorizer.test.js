@@ -13,6 +13,8 @@ const VALID = 'sk_live_' + 'a'.repeat(32);
 const INACTIVE = 'sk_live_' + 'b'.repeat(32);
 const FLAKY = 'sk_live_' + 'c'.repeat(32);
 const NO_CUSTOMER = 'sk_live_' + 'd'.repeat(32);
+const MULTI = 'sk_live_' + 'e'.repeat(32);
+const OLD_SHAPE = 'sk_live_' + 'f'.repeat(32);
 const ARN = 'arn:aws:execute-api:us-east-1:123456789012:abc123/prod/POST/v1/sms/send';
 
 const calls = [];
@@ -29,6 +31,9 @@ const server = http.createServer((req, res) => {
         const answer = key === VALID || key === FLAKY
             ? { active: true, keyId: 'key_1', customerId: 'cust_1', subscriptionId: 'sub_1',
                 subscriptionIds: ['sub_1'], productType: 'API', scopes: ['usage:write'] }
+            : key === MULTI ? { active: true, keyId: 'key_m', customerId: 'cust_1', subscriptionId: 'sub_a',
+                subscriptionIds: ['sub_a', 'sub_b'], productType: 'API', scopes: [] }
+            : key === OLD_SHAPE ? { active: true, keyId: 'key_o', customerId: 'cust_1', subscriptionId: 'sub_old' }
             : key === NO_CUSTOMER ? { active: true } : { active: false };
         res.writeHead(200, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify(answer));
@@ -76,6 +81,17 @@ async function run() {
     assertEquals(calls.length, 1, 'one introspection call');
     assertEquals(calls[0].headers['x-api-key'], 'sk_live_tenant_test_key', 'tenant key sent as X-API-Key');
     assertEquals(calls[0].key, VALID, 'customer key sent in the body');
+
+    assertEquals(p.context.subscriptionIds, 'sub_1', 'context.subscriptionIds');
+
+    console.log('\nTest 2b: a key bound to several subscriptions names none of them (2.9.0)');
+    const callsBefore = calls.length;
+    const pm = await auth.handler({ authorizationToken: `Bearer ${MULTI}`, methodArn: ARN });
+    assertEquals(pm.context.subscriptionId, '', 'several subscriptions → no single subscriptionId (was the first, sub_a)');
+    assertEquals(pm.context.subscriptionIds, 'sub_a,sub_b', 'all of them in subscriptionIds');
+    const po = await auth.handler({ authorizationToken: `Bearer ${OLD_SHAPE}`, methodArn: ARN });
+    assertEquals(po.context.subscriptionId, 'sub_old', 'an answer without subscriptionIds keeps its subscriptionId');
+    calls.length = callsBefore; // the next test counts introspections of VALID only
 
     console.log('\nTest 3: answers are cached per container');
     await auth.handler({ authorizationToken: `Bearer ${VALID}`, methodArn: ARN });

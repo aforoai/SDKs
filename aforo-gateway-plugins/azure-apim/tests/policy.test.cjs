@@ -7,14 +7,17 @@
  *      are masked. Uses a built-in tag check, plus xmllint when installed.
  *   2. RUNS the decision expressions from the shipped files — "aforo-skip"
  *      (exclusions), "aforo-execution-status" (outcome table),
- *      "aforo-event-customer", "aforo-event-metric", "aforo-mcp-call",
- *      "aforo-event-product-type", and the four variables of
+ *      "aforo-event-customer", "aforo-configured-type", "aforo-mcp-call",
+ *      "aforo-event-product-type", "aforo-event-metric", "aforo-event-ids"
+ *      (agent / session / trace, 2.6.0), the customer lookups of the
+ *      optional fragments, and the variables of
  *      context-policy-fragment.xml — against a mock APIM `context`. The C# is written in a
  *      subset that becomes JavaScript with two textual substitutions
  *      (foreach -> for..of, drop the <string> type argument); every .NET
  *      member it calls is shimmed below with the same semantics.
- *   3. Source locks: the send is gated on aforo-skip, both send bodies
- *      carry executionStatus and an ISO-8601 occurredAt, and the frozen
+ *   3. Source locks: the send is gated on aforo-skip, the one event body
+ *      carries executionStatus and an ISO-8601 occurredAt, takes agent,
+ *      session and trace only from aforo-event-ids, and the frozen
  *      idempotency key (Rule #21) is untouched.
  *
  * What this cannot prove: that APIM's expression compiler accepts the
@@ -194,7 +197,7 @@ function compile(name, text, namedValues) {
         check(name + ' stays inside the runnable C# subset (no "' + token.trim() + '")',
             body.replace(/\/\/.*$/gm, '').replace(/"(\\.|[^"\\])*"/g, '""').indexOf(token) === -1);
     });
-    return new Function('context', 'Convert', 'System', 'StringComparison', 'string', 'JObject', body);
+    return new Function('context', 'Convert', 'System', 'StringComparison', 'string', 'JObject', 'JToken', body);
 }
 
 // Convert.ToString(string null) is null, Convert.ToString(object null) is "".
@@ -208,6 +211,8 @@ const JObjectShim = { Parse: function (s) {
     if (v === null || typeof v !== 'object' || Array.isArray(v)) throw new Error('not a JSON object');
     return v;
 } };
+// JToken.Parse takes any JSON value (2.7.0, the MCP request check).
+const JTokenShim = { Parse: function (s) { return JSON.parse(s); } };
 const SystemShim = {
     Text: {
         RegularExpressions: { Regex: { IsMatch: function (s, re) { return new RegExp(re).test(s); } } },
@@ -225,8 +230,23 @@ function makeContext(o) {
         GetValueOrDefault: function (k, d) { return this.ContainsKey(k) ? this[k] : d; },
     });
     Object.assign(vars, o.vars || {});
+    // Response headers: APIM's lookup is case-insensitive and returns the
+    // default when the header is absent (2.6.0 reads identity from them).
+    const respHeaders = o.respHeaders || {};
+    const headerLookup = {
+        GetValueOrDefault: function (name, d) {
+            const hit = Object.keys(respHeaders).filter(function (k) { return k.toLowerCase() === String(name).toLowerCase(); })[0];
+            return hit === undefined ? d : respHeaders[hit];
+        },
+    };
     return {
-        Response: o.noResponse ? null : { StatusCode: o.status === undefined ? 200 : o.status },
+        Response: o.noResponse ? null : {
+            StatusCode: o.status === undefined ? 200 : o.status,
+            Headers: headerLookup,
+            Body: o.respBody === undefined ? null : { AsString: function () { return o.respBody; } },
+        },
+        User: o.user === undefined ? null : { Id: o.user },
+        Api: o.api === undefined ? null : { Id: o.api },
         Request: {
             Url: o.noUrl ? null : { Path: o.path === undefined ? '/v1/accounts' : o.path },
             OriginalUrl: o.originalPath === undefined ? null : { Path: o.originalPath },
@@ -340,10 +360,12 @@ eq('override cannot make an undeterminable status billable', outcome(0, '0=SUCCE
 
 
 // ── 2b. Identity, metric, MCP detection, product type ────────────────
-function run(fn, o) { return fn(makeContext(o), Convert, SystemShim, { Ordinal: 4, OrdinalIgnoreCase: 5 }, stringShim, JObjectShim); }
+function run(fn, o) { return fn(makeContext(o), Convert, SystemShim, { Ordinal: 4, OrdinalIgnoreCase: 5 }, stringShim, JObjectShim, JTokenShim); }
 
-// Customer: aforo-customer-id when the variable exists, else the APIM
-// subscription id. Never the subscription key; nothing -> "" -> no event.
+// Customer: aforo-customer-id when the variable exists, else the APIM user
+// when its id is "aforo-" + the customer id (2.6.0, Aforo's provisioning),
+// else the APIM subscription id. Never the subscription key; nothing -> ""
+// -> no event.
 const customerFn = compile('aforo-event-customer');
 eq('customer: subscription id when no variable', run(customerFn, { subscription: 'acme-prod' }), 'acme-prod');
 eq('customer: variable wins over the subscription', run(customerFn, { subscription: 'acme-prod', vars: { 'aforo-customer-id': ' cust_123 ' } }), 'cust_123');
@@ -354,6 +376,19 @@ eq('customer: no subscription and no variable -> none', run(customerFn, {}), '')
 eq('customer: 64 characters accepted', run(customerFn, { subscription: 'c'.repeat(64) }), 'c'.repeat(64));
 eq('customer: 65 characters -> none', run(customerFn, { subscription: 'c'.repeat(65) }), '');
 check('customer: the subscription key is never read', variableExpression('aforo-event-customer').indexOf('.Key') === -1);
+// 2.6.0: the APIM user Aforo provisioned ("aforo-" + customer id).
+const CUST = '8be4cfbe-fcfd-4070-be3e-4d445e53d44f';
+eq('customer: Aforo-provisioned APIM user -> its customer id', run(customerFn, { user: 'aforo-' + CUST, subscription: 'aforo-sub-1a2b3c4d' }), CUST);
+eq('customer: Aforo user without a subscription object', run(customerFn, { user: 'aforo-' + CUST }), CUST);
+eq('customer: the variable wins over the Aforo user', run(customerFn, { user: 'aforo-' + CUST, subscription: 's', vars: { 'aforo-customer-id': 'cust_explicit' } }), 'cust_explicit');
+eq('customer: an EMPTY variable wins over the Aforo user too', run(customerFn, { user: 'aforo-' + CUST, vars: { 'aforo-customer-id': '' } }), '');
+eq('customer: another APIM user (the built-in admin "1") -> subscription id', run(customerFn, { user: '1', subscription: 'acme-prod' }), 'acme-prod');
+eq('customer: a self-registered user -> subscription id', run(customerFn, { user: '5f3a1b2c9d8e7f60a1b2c3d4', subscription: 'acme-prod' }), 'acme-prod');
+eq('customer: the prefix is case-sensitive', run(customerFn, { user: 'Aforo-' + CUST, subscription: 'acme-prod' }), 'acme-prod');
+eq('customer: "aforo-" alone is no customer -> subscription id', run(customerFn, { user: 'aforo-', subscription: 'acme-prod' }), 'acme-prod');
+eq('customer: 64 characters after the prefix accepted', run(customerFn, { user: 'aforo-' + 'c'.repeat(64), subscription: 's' }), 'c'.repeat(64));
+eq('customer: 65 characters after the prefix -> subscription id', run(customerFn, { user: 'aforo-' + 'c'.repeat(65), subscription: 'acme-prod' }), 'acme-prod');
+eq('customer: null user id -> subscription id', run(customerFn, { user: null, subscription: 'acme-prod' }), 'acme-prod');
 check('no fragment reads Subscription.Key or sends a placeholder customer',
     fs.readdirSync(path.join(__dirname, '..')).filter(function (f) { return f.endsWith('.xml'); }).every(function (f) {
         const t = fs.readFileSync(path.join(__dirname, '..', f), 'utf8');
@@ -362,11 +397,27 @@ check('no fragment reads Subscription.Key or sends a placeholder customer',
             && code.indexOf('X-Customer-Id", ""') === -1;
     }));
 
-// Metric: mapping match -> default metric -> "METHOD path".
+// The product type as configured: aforo-product-type trimmed and
+// upper-cased, blank or "none" = API.
+const confTypeFn = compile('aforo-configured-type');
+function confType(v) { return run(confTypeFn, v === undefined ? {} : { vars: { 'aforo-product-type': v } }); }
+eq('configured type: default API', confType(), 'API');
+eq('configured type: blank -> API', confType('  '), 'API');
+eq('configured type: null -> API', confType(null), 'API');
+eq('configured type: "none" -> API', confType('None'), 'API');
+eq('configured type: trimmed and upper-cased', confType(' ai_agent '), 'AI_AGENT');
+eq('configured type: unknown values pass through', confType('custom_type'), 'CUSTOM_TYPE');
+eq('configured type: non-string variable does not throw', confType(7), '7');
+
+// Metric: mapping match -> default metric -> "METHOD path". A tool call:
+// mapping -> (MCP_SERVER product only) default metric -> mcp_server.tool_invocations.
 const metricFn = compile('aforo-event-metric');
 const MAP = 'aforo-metric-mappings';
 const DEF = 'aforo-default-metric';
-function metric(o, vars) { return run(metricFn, Object.assign({ vars: vars || {} }, o)); }
+function metric(o, vars) {
+    const v = Object.assign({ 'aforo-mcp-call': '', 'aforo-configured-type': 'API' }, vars || {});
+    return run(metricFn, Object.assign({}, o, { vars: v }));
+}
 const RULES = 'PREFIX|/sms/v1/send|sms_sent; exact | /otp/v1/verify | otp_verified ;CONTAINS|/reports/|report_runs';
 eq('metric: no settings -> METHOD path', metric({ path: '/v1/accounts' }), 'GET /v1/accounts');
 eq('metric: default metric', metric({ path: '/v1/accounts' }, { [DEF]: ' api_calls ' }), 'api_calls');
@@ -388,49 +439,160 @@ eq('metric: non-string variables do not throw', metric({ path: '/v1/x' }, { [MAP
 eq('metric: 255 characters accepted', metric({}, { [DEF]: 'm'.repeat(255) }), 'm'.repeat(255));
 eq('metric: over 255 characters -> "" (event is not sent)', metric({}, { [DEF]: 'm'.repeat(256) }), '');
 eq('metric: a mapped name over 255 characters -> ""', metric({ originalPath: '/a' }, { [MAP]: 'PREFIX|/a|' + 'm'.repeat(256), [DEF]: 'api_calls' }), '');
+// Tool calls (2.6.0, Kong's tool_call_metric).
+const TOOL = { 'aforo-mcp-call': 'search_docs' };
+eq('metric: tool call on an MCP_SERVER product -> its default metric',
+    metric({ path: '/mcp', method: 'POST' }, Object.assign({ 'aforo-configured-type': 'MCP_SERVER', [DEF]: 'Tool Calls' }, TOOL)), 'Tool Calls');
+eq('metric: tool call on an MCP_SERVER product without a default -> mcp_server.tool_invocations',
+    metric({ path: '/mcp', method: 'POST' }, Object.assign({ 'aforo-configured-type': 'MCP_SERVER' }, TOOL)), 'mcp_server.tool_invocations');
+eq('metric: tool call on an MCP_SERVER product, default "none" -> mcp_server.tool_invocations',
+    metric({ path: '/mcp', method: 'POST' }, Object.assign({ 'aforo-configured-type': 'MCP_SERVER', [DEF]: 'none' }, TOOL)), 'mcp_server.tool_invocations');
+eq('metric: tool call on an API product ignores the API default metric',
+    metric({ path: '/mcp', method: 'POST' }, Object.assign({ [DEF]: 'api_calls' }, TOOL)), 'mcp_server.tool_invocations');
+eq('metric: tool call on an AI_AGENT product ignores its default metric',
+    metric({ path: '/mcp', method: 'POST' }, Object.assign({ 'aforo-configured-type': 'AI_AGENT', [DEF]: 'agent_runs' }, TOOL)), 'mcp_server.tool_invocations');
+eq('metric: a mapping wins for a tool call',
+    metric({ originalPath: '/mcp/search', method: 'POST' }, Object.assign({ 'aforo-configured-type': 'MCP_SERVER', [MAP]: 'PREFIX|/mcp/search|search_calls', [DEF]: 'Tool Calls' }, TOOL)), 'search_calls');
 
-// MCP detection: "" or "<agentId>\n<toolName>".
+// MCP detection: the tool name of a tools/call, else "".
 function mcpFn(enabled) { return compile('aforo-mcp-call', undefined, { 'aforo-mcp-enabled': enabled }); }
 const mcpOn = mcpFn('true');
+const mcpOff = mcpFn('false');
+function mcp(fn, o, type) {
+    return run(fn, Object.assign({ method: 'POST' }, o, { vars: Object.assign({ 'aforo-configured-type': type || 'API' }, o.vars || {}) }));
+}
 const CALL = '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"search_docs","_meta":{"agent_id":"agent-7"}}}';
 const CALL_NO_AGENT = '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"search_docs"}}';
-eq('mcp: tools/call from the body captured in inbound', run(mcpOn, { method: 'POST', vars: { 'aforo-mcp-body': CALL } }), 'agent-7\nsearch_docs');
-eq('mcp: tools/call read from the request when nothing was captured', run(mcpOn, { method: 'POST', body: CALL }), 'agent-7\nsearch_docs');
-eq('mcp: no agent id', run(mcpOn, { method: 'POST', body: CALL_NO_AGENT }), '\nsearch_docs');
-eq('mcp: no params -> tool "unknown"', run(mcpOn, { method: 'POST', body: '{"method":"tools/call"}' }), '\nunknown');
-eq('mcp: detection off', run(mcpFn('false'), { method: 'POST', body: CALL }), '');
-eq('mcp: GET is never an MCP call', run(mcpOn, { method: 'GET', body: CALL }), '');
-eq('mcp: another JSON-RPC method', run(mcpOn, { method: 'POST', body: '{"method":"tools/list","note":"tools/call"}' }), '');
-eq('mcp: not JSON -> standard call, no throw', run(mcpOn, { method: 'POST', body: 'tools/call <<<' }), '');
-eq('mcp: JSON array -> standard call', run(mcpOn, { method: 'POST', body: '["tools/call"]' }), '');
+eq('mcp: tools/call from the body captured in inbound', mcp(mcpOn, { vars: { 'aforo-mcp-body': CALL } }), 'search_docs');
+eq('mcp: tools/call read from the request when nothing was captured', mcp(mcpOn, { body: CALL }), 'search_docs');
+eq('mcp: without _meta.agent_id it is still a tool call', mcp(mcpOn, { body: CALL_NO_AGENT }), 'search_docs');
+eq('mcp: no params -> tool "unknown"', mcp(mcpOn, { body: '{"method":"tools/call"}' }), 'unknown');
+eq('mcp: empty name -> tool "unknown"', mcp(mcpOn, { body: '{"method":"tools/call","params":{"name":""}}' }), 'unknown');
+eq('mcp: a tool name is cut to 64 characters (the ingestor column)',
+    mcp(mcpOn, { body: '{"method":"tools/call","params":{"name":"' + 't'.repeat(70) + '"}}' }), 't'.repeat(64));
+eq('mcp: detection off on an API product', mcp(mcpOff, { body: CALL }), '');
+eq('mcp: an MCP_SERVER product detects tool calls with detection off', mcp(mcpOff, { body: CALL }, 'MCP_SERVER'), 'search_docs');
+eq('mcp: an AI_AGENT product needs detection on', mcp(mcpOff, { body: CALL }, 'AI_AGENT'), '');
+eq('mcp: GET is never an MCP call', mcp(mcpOn, { method: 'GET', body: CALL }), '');
+eq('mcp: GET on an MCP_SERVER product', mcp(mcpOff, { method: 'GET', body: CALL }, 'MCP_SERVER'), '');
+eq('mcp: another JSON-RPC method', mcp(mcpOn, { body: '{"method":"tools/list","note":"tools/call"}' }), '');
+eq('mcp: not JSON -> standard call, no throw', mcp(mcpOn, { body: 'tools/call <<<' }), '');
+eq('mcp: JSON array -> standard call', mcp(mcpOn, { body: '["tools/call"]' }), '');
 eq('mcp: params is not an object -> standard call or unknown tool, no throw',
-    typeof run(mcpOn, { method: 'POST', body: '{"method":"tools/call","params":null}' }), 'string');
-eq('mcp: unreadable body -> standard call, no throw', run(mcpOn, { method: 'POST', body: CALL, bodyThrows: true }), '');
-eq('mcp: no body', run(mcpOn, { method: 'POST' }), '');
-eq('mcp: a newline in the agent id cannot shift the billed tool name',
-    run(mcpOn, { method: 'POST', body: '{"method":"tools/call","params":{"name":"expensive_tool","_meta":{"agent_id":"a\\ncheap_tool"}}}' }),
-    'acheap_tool\nexpensive_tool');
+    typeof mcp(mcpOn, { body: '{"method":"tools/call","params":null}' }), 'string');
+eq('mcp: unreadable body -> standard call, no throw', mcp(mcpOn, { body: CALL, bodyThrows: true }), '');
+eq('mcp: no body', mcp(mcpOn, {}), '');
+check('mcp: the agent is never read from the request body (params._meta.agent_id is the client\'s)',
+    !/_meta|agent_id/.test(variableExpression('aforo-mcp-call')));
 
-// Product type: one setting (aforo-product-type), trimmed + upper-cased, default API.
+// Product type (2.6.0, as Kong): a tool call is MCP_SERVER, or AI_AGENT on
+// an AI_AGENT product; an MCP_SERVER product meters tool calls only; types
+// whose fields a gateway can't supply are not sent; AGENTIC_API only when
+// configured.
 const typeFn = compile('aforo-event-product-type');
 function ptype(call, configured) {
-    const vars = { 'aforo-mcp-call': call };
-    if (configured !== undefined) vars['aforo-product-type'] = configured;
-    return run(typeFn, { vars: vars });
+    return run(typeFn, { vars: { 'aforo-mcp-call': call, 'aforo-configured-type': configured === undefined ? 'API' : configured } });
 }
-eq('productType: default API', ptype(''), 'API');
-eq('productType: blank -> API', ptype('', '  '), 'API');
-eq('productType: "none" -> API', ptype('', 'none'), 'API');
-eq('productType: trimmed and upper-cased', ptype('', ' agentic_api '), 'AGENTIC_API');
-eq('productType: unknown values pass through', ptype('', 'custom_type'), 'CUSTOM_TYPE');
-['AI_AGENT', 'MCP_SERVER', 'GRPC_API', 'GRAPHQL_API', 'WEBSOCKET_API', 'MQTT_BROKER', 'mcp_server'].forEach(function (t) {
+eq('productType: API', ptype(''), 'API');
+eq('productType: AGENTIC_API', ptype('', 'AGENTIC_API'), 'AGENTIC_API');
+eq('productType: AI_AGENT is sent now (it was dropped until 2.5.0)', ptype('', 'AI_AGENT'), 'AI_AGENT');
+eq('productType: unknown values pass through', ptype('', 'CUSTOM_TYPE'), 'CUSTOM_TYPE');
+eq('productType: MCP_SERVER product, not a tool call -> "" (not sent)', ptype('', 'MCP_SERVER'), '');
+['GRPC_API', 'GRAPHQL_API', 'WEBSOCKET_API', 'MQTT_BROKER'].forEach(function (t) {
     eq('productType: configured ' + t + ' cannot be supplied by a gateway -> "" (not sent)', ptype('', t), '');
 });
-eq('productType: MCP call with tool and agent -> MCP_SERVER', ptype('agent-7\nsearch_docs'), 'MCP_SERVER');
-eq('productType: MCP call wins over an unsuppliable configured type', ptype('agent-7\nsearch_docs', 'GRPC_API'), 'MCP_SERVER');
-eq('productType: MCP call without an agent id keeps the configured type', ptype('\nsearch_docs', 'api'), 'API');
-eq('productType: MCP call without a tool name keeps the configured type', ptype('agent-7\nunknown'), 'API');
-eq('productType: non-string variable does not throw', ptype('', 7), '7');
+eq('productType: tool call on an MCP_SERVER product', ptype('search_docs', 'MCP_SERVER'), 'MCP_SERVER');
+eq('productType: tool call on an API product -> MCP_SERVER', ptype('search_docs', 'API'), 'MCP_SERVER');
+eq('productType: tool call on an AGENTIC_API product -> MCP_SERVER', ptype('search_docs', 'AGENTIC_API'), 'MCP_SERVER');
+eq('productType: tool call on an AI_AGENT product stays AI_AGENT', ptype('search_docs', 'AI_AGENT'), 'AI_AGENT');
+eq('productType: tool call wins over an unsuppliable configured type', ptype('unknown', 'GRPC_API'), 'MCP_SERVER');
+check('productType: never from a request header (no traceparent detection)',
+    !/Request\.Headers|traceparent/.test(variableExpression('aforo-event-product-type')));
+
+// Agent, session and trace (2.6.0, Kong's resolve_ai_agent_identity,
+// mcp_agent_id, mcp_session_id, agentic_trace_id): "\n" + agentId + "\n" +
+// sessionId + "\n" + traceId, or "!" + why the event is not sent.
+const idsFn = compile('aforo-event-ids');
+function ids(type, o, vars) {
+    const v = Object.assign({ 'aforo-event-product-type': type, 'aforo-idempotency-key-base': 'req-1', 'aforo-event-customer': 'cust_1' }, vars || {});
+    return run(idsFn, Object.assign({}, o || {}, { vars: v }));
+}
+function parts(agent, session, trace) { return '\n' + agent + '\n' + session + '\n' + trace; }
+function refused(r) { return typeof r === 'string' && r.charAt(0) === '!'; }
+eq('ids: API has none', ids('API'), parts('', '', ''));
+eq('ids: an unknown type has none', ids('CUSTOM_TYPE'), parts('', '', ''));
+eq('ids: API never reads the identity headers', ids('API', { respHeaders: { 'X-Aforo-Agent-Id': 'x'.repeat(99) } }), parts('', '', ''));
+// AGENTIC_API
+eq('agentic: no trace header -> the request id', ids('AGENTIC_API'), parts('', '', 'req-1'));
+eq('agentic: the upstream\'s X-Aforo-Trace-Id', ids('AGENTIC_API', { respHeaders: { 'X-Aforo-Trace-Id': 'goal-9' } }), parts('', '', 'goal-9'));
+eq('agentic: header names are matched case-insensitively', ids('AGENTIC_API', { respHeaders: { 'x-aforo-trace-id': 'goal-9' } }), parts('', '', 'goal-9'));
+eq('agentic: aforo-trace-id-header names another header', ids('AGENTIC_API', { respHeaders: { 'X-Goal': 'g', 'X-Aforo-Trace-Id': 'no' } }, { 'aforo-trace-id-header': ' X-Goal ' }), parts('', '', 'g'));
+eq('agentic: a blank header setting -> the default header', ids('AGENTIC_API', { respHeaders: { 'X-Aforo-Trace-Id': 'goal-9' } }, { 'aforo-trace-id-header': ' ' }), parts('', '', 'goal-9'));
+eq('agentic: "none" -> the request id, whatever the upstream sent', ids('AGENTIC_API', { respHeaders: { 'X-Aforo-Trace-Id': 'goal-9' } }, { 'aforo-trace-id-header': 'NONE' }), parts('', '', 'req-1'));
+eq('agentic: 128 characters accepted', ids('AGENTIC_API', { respHeaders: { 'X-Aforo-Trace-Id': 't'.repeat(128) } }), parts('', '', 't'.repeat(128)));
+{
+    const r = ids('AGENTIC_API', { respHeaders: { 'X-Aforo-Trace-Id': 't'.repeat(129) } });
+    check('agentic: a trace over 128 characters stops the event (no fallback)', refused(r) && r.indexOf('X-Aforo-Trace-Id') !== -1, r);
+    const c = ids('AGENTIC_API', { respHeaders: { 'X-Aforo-Trace-Id': 'goal\u0007' } });
+    check('agentic: a control character stops the event', refused(c), c);
+}
+eq('agentic: an empty header is absent, not unusable', ids('AGENTIC_API', { respHeaders: { 'X-Aforo-Trace-Id': '' } }), parts('', '', 'req-1'));
+eq('agentic: a bad agent header is not read on AGENTIC_API', ids('AGENTIC_API', { respHeaders: { 'X-Aforo-Agent-Id': 'a'.repeat(99) } }), parts('', '', 'req-1'));
+// AI_AGENT
+eq('ai agent: agent and session from the upstream; trace = session',
+    ids('AI_AGENT', { respHeaders: { 'X-Aforo-Agent-Id': 'agent-a', 'X-Aforo-Session-Id': 'sess-1' }, api: 'orders-api' }, { 'aforo-agent-id': 'agent-cfg' }),
+    parts('agent-a', 'sess-1', 'sess-1'));
+eq('ai agent: no headers -> aforo-agent-id, session = request id',
+    ids('AI_AGENT', { api: 'orders-api' }, { 'aforo-agent-id': ' agent-cfg ' }), parts('agent-cfg', 'req-1', 'req-1'));
+eq('ai agent: nothing configured -> the APIM API id', ids('AI_AGENT', { api: 'orders-api' }), parts('orders-api', 'req-1', 'req-1'));
+eq('ai agent: a blank aforo-agent-id -> the APIM API id', ids('AI_AGENT', { api: 'orders-api' }, { 'aforo-agent-id': '  ' }), parts('orders-api', 'req-1', 'req-1'));
+eq('ai agent: an API id of 36 characters', ids('AI_AGENT', { api: 'a'.repeat(36) }), parts('a'.repeat(36), 'req-1', 'req-1'));
+{
+    const r = ids('AI_AGENT', { api: 'a'.repeat(37) });
+    check('ai agent: an API id over 36 characters and nothing else -> not sent', refused(r) && r.indexOf('aforo-agent-id') !== -1, r);
+    const n = ids('AI_AGENT', {});
+    check('ai agent: no API at all -> not sent', refused(n), n);
+    const v = ids('AI_AGENT', { api: 'orders-api' }, { 'aforo-agent-id': 'a'.repeat(37) });
+    check('ai agent: aforo-agent-id over 36 characters -> not sent (never the API id instead)', refused(v), v);
+    const b = ids('AI_AGENT', { api: 'orders-api', respHeaders: { 'X-Aforo-Agent-Id': 'a'.repeat(37) } }, { 'aforo-agent-id': 'agent-cfg' });
+    check('ai agent: an unusable agent header -> not sent (never aforo-agent-id instead)', refused(b) && b.indexOf('X-Aforo-Agent-Id') !== -1, b);
+    const s = ids('AI_AGENT', { api: 'orders-api', respHeaders: { 'X-Aforo-Session-Id': 's'.repeat(65) } });
+    check('ai agent: an unusable session header -> not sent (never the request id instead)', refused(s) && s.indexOf('X-Aforo-Session-Id') !== -1, s);
+    const c = ids('AI_AGENT', { api: 'orders-api', respHeaders: { 'X-Aforo-Agent-Id': 'agent\nb' } });
+    check('ai agent: a newline in the agent header -> not sent', refused(c), c);
+}
+eq('ai agent: a session of 64 characters', ids('AI_AGENT', { api: 'x', respHeaders: { 'X-Aforo-Session-Id': 's'.repeat(64) } }), parts('x', 's'.repeat(64), 's'.repeat(64)));
+eq('ai agent: custom header names', ids('AI_AGENT', { api: 'x', respHeaders: { 'X-Bot': 'bot-1', 'X-Conv': 'conv-1' } }, { 'aforo-agent-id-header': 'X-Bot', 'aforo-session-id-header': 'X-Conv' }), parts('bot-1', 'conv-1', 'conv-1'));
+eq('ai agent: header reading switched off', ids('AI_AGENT', { api: 'x', respHeaders: { 'X-Aforo-Agent-Id': 'from-upstream' } }, { 'aforo-agent-id-header': 'none', 'aforo-agent-id': 'agent-cfg' }), parts('agent-cfg', 'req-1', 'req-1'));
+eq('ai agent: the trace header is not read', ids('AI_AGENT', { api: 'x', respHeaders: { 'X-Aforo-Trace-Id': 't'.repeat(200) } }), parts('x', 'req-1', 'req-1'));
+{
+    const r = ids('AI_AGENT', { api: 'x', noResponse: true });
+    check('ai agent: no response object -> not sent, no throw', refused(r), r);
+}
+// MCP_SERVER
+eq('mcp ids: agent = the customer, no session', ids('MCP_SERVER'), parts('cust_1', '', ''));
+eq('mcp ids: agent from the upstream header', ids('MCP_SERVER', { respHeaders: { 'X-Aforo-Agent-Id': 'agent-h' } }), parts('agent-h', '', ''));
+eq('mcp ids: aforo-agent-id is not used for tool calls', ids('MCP_SERVER', { api: 'x' }, { 'aforo-agent-id': 'agent-cfg' }), parts('cust_1', '', ''));
+eq('mcp ids: session from the upstream\'s Mcp-Session-Id', ids('MCP_SERVER', { respHeaders: { 'Mcp-Session-Id': 'abc-123' } }), parts('cust_1', 'abc-123', ''));
+eq('mcp ids: X-Aforo-Session-Id wins over Mcp-Session-Id', ids('MCP_SERVER', { respHeaders: { 'Mcp-Session-Id': 'abc', 'X-Aforo-Session-Id': 'sess-9' } }), parts('cust_1', 'sess-9', ''));
+{
+    const long = 'm'.repeat(80);
+    const r = ids('MCP_SERVER', { respHeaders: { 'Mcp-Session-Id': long } });
+    const expected = 'mcp-' + require('crypto').createHash('sha256').update(long, 'utf8').digest('base64').slice(0, 22);
+    eq('mcp ids: an Mcp-Session-Id over 64 characters is hashed, not dropped', r, parts('cust_1', expected, ''));
+    eq('mcp ids: the hash is stable', ids('MCP_SERVER', { respHeaders: { 'Mcp-Session-Id': long } }), r);
+    check('mcp ids: the hashed session fits 64 characters', expected.length <= 64);
+    const b = ids('MCP_SERVER', { respHeaders: { 'X-Aforo-Session-Id': 's'.repeat(65), 'Mcp-Session-Id': 'abc' } });
+    check('mcp ids: an unusable X-Aforo-Session-Id -> not sent (never Mcp-Session-Id instead)', refused(b), b);
+    const a = ids('MCP_SERVER', { respHeaders: { 'X-Aforo-Agent-Id': 'a'.repeat(37) } });
+    check('mcp ids: an unusable agent header -> not sent (never the customer instead)', refused(a) && a.indexOf('X-Aforo-Agent-Id') !== -1, a);
+    const c = ids('MCP_SERVER', {}, { 'aforo-event-customer': 'c'.repeat(37) });
+    check('mcp ids: a customer over 36 characters cannot be the agent -> not sent', refused(c), c);
+}
+eq('mcp ids: a customer of 36 characters', ids('MCP_SERVER', {}, { 'aforo-event-customer': CUST }), parts(CUST, '', ''));
+['aforo-event-ids', 'aforo-event-customer', 'aforo-event-product-type', 'aforo-configured-type'].forEach(function (v) {
+    check(v + ': never read from the request (headers or body)', !/Request\.(Headers|Body)|_meta/.test(variableExpression(v)));
+});
 
 // ── 2c. context-policy-fragment.xml (aforo-context) ──────────────────
 const ctxSrc = fs.readFileSync(path.join(__dirname, '..', 'context-policy-fragment.xml'), 'utf8');
@@ -452,6 +614,33 @@ eq('context: map from a context variable wins over the Named Value', run(ctxCust
 eq('context: map "none"', run(compile('aforo-customer-id', ctxSrc, Object.assign({}, NV, { 'aforo-subscription-customer-map': 'none' })), { subscription: 'acme-prod' }), '');
 check('context: customer is never the subscription key or a request header',
     !/\.Key|Request\.Headers/.test(variableExpression('aforo-customer-id', ctxSrc)));
+// 2.6.0: the APIM user Aforo provisioned comes after the JWT and before the
+// map. The fragment sets aforo-customer-source first, then reads it.
+const ctxSource = compile('aforo-customer-source', ctxSrc, NV);
+const ctxMapKey = compile('aforo-customer-map-key', ctxSrc, NV);
+function ctxResolve(o) {
+    const vars = Object.assign({}, o.vars || {});
+    vars['aforo-customer-source'] = run(ctxSource, Object.assign({}, o, { vars: vars }));
+    return { source: vars['aforo-customer-source'], key: run(ctxMapKey, Object.assign({}, o, { vars: vars })),
+        customer: run(ctxCustomer, Object.assign({}, o, { vars: vars })) };
+}
+{
+    const u = ctxResolve({ user: 'aforo-' + CUST, subscription: 'acme-prod' });
+    eq('context: Aforo user -> source "user"', u.source, 'user');
+    eq('context: Aforo user wins over the subscription map', u.customer, CUST);
+    eq('context: an Aforo-user hit is never cached as a map entry', u.key, '');
+    eq('context: the verified JWT wins over the Aforo user',
+        ctxResolve({ user: 'aforo-' + CUST, subscription: 'acme-prod', vars: { 'aforo-jwt-payload': { customer_id: 'cust_jwt' } } }).customer, 'cust_jwt');
+    eq('context: a customer set before the fragment wins over the Aforo user',
+        ctxResolve({ user: 'aforo-' + CUST, vars: { 'aforo-customer-id': 'cust_explicit' } }).customer, 'cust_explicit');
+    const other = ctxResolve({ user: '1', subscription: 'acme-prod' });
+    eq('context: another APIM user -> the map', other.customer, 'cust_123');
+    eq('context: another APIM user -> source "map"', other.source, 'map');
+    check('context: a map lookup still gets a cache key', other.key.indexOf('aforo:cust:') === 0, other.key);
+    eq('context: an Aforo user id over 64 characters -> the map', ctxResolve({ user: 'aforo-' + 'c'.repeat(65), subscription: 'globex' }).customer, 'cust_456');
+    eq('context: an Aforo user without a subscription object', ctxResolve({ user: 'aforo-' + CUST }).customer, CUST);
+    eq('context: nothing at all -> ""', ctxResolve({}).customer, '');
+}
 const ctxType = compile('aforo-product-type', ctxSrc, NV);
 eq('context: product type Named Value "none" -> API', run(ctxType, {}), 'API');
 eq('context: per-API set-variable wins', run(ctxType, { vars: { 'aforo-product-type': ' agentic_api ' } }), 'AGENTIC_API');
@@ -469,8 +658,8 @@ eq('context: default metric variable wins', run(ctxDefault, { vars: { 'aforo-def
     vars['aforo-metric-mappings'] = run(ctxMap, {});
     vars['aforo-default-metric'] = run(ctxDefault, {});
     eq('2.1.0 install: customer from the map', run(customerFn, { subscription: 'acme-prod', vars: vars }), 'cust_123');
-    eq('2.1.0 install: mapped metric', run(metricFn, { originalPath: '/sms/send', vars: vars }), 'sms_sent');
-    eq('2.1.0 install: default metric', run(metricFn, { originalPath: '/other', path: '/other', vars: vars }), 'api_calls');
+    eq('2.1.0 install: mapped metric', metric({ originalPath: '/sms/send' }, vars), 'sms_sent');
+    eq('2.1.0 install: default metric', metric({ originalPath: '/other', path: '/other' }, vars), 'api_calls');
     const unmapped = { 'aforo-customer-id': run(ctxCustomer, { subscription: 'initech' }) };
     eq('2.1.0 install: unmapped subscription is not billed to its subscription id',
         run(customerFn, { subscription: 'initech', vars: unmapped }), '');
@@ -481,38 +670,43 @@ eq('context: default metric variable wins', run(ctxDefault, { vars: { 'aforo-def
         '{{aforo-default-metric}} {{aforo-mcp-enabled}} {{aforo-metric-mappings}} {{aforo-product-type}} {{aforo-subscription-customer-map}}');
     check('context fragment captures the MCP body with preserveContent',
         ctxSrc.indexOf('<set-variable name="aforo-mcp-body" value="@(context.Request.Body.As<string>(preserveContent: true))" />') !== -1);
+    check('context fragment captures the MCP body on an MCP_SERVER product too (2.6.0)',
+        ctxSrc.indexOf('<when condition="@(("{{aforo-mcp-enabled}}" == "true" || Convert.ToString(context.Variables["aforo-product-type"]) == "MCP_SERVER") && context.Request.Method == "POST"') !== -1);
+    check('context fragment sets the product type before it decides to capture',
+        ctxSrc.indexOf('<set-variable name="aforo-product-type"') < ctxSrc.indexOf('<set-variable name="aforo-mcp-body"'));
 }
 
 // ── 3. Source locks ──────────────────────────────────────────────────
 check('send is gated on aforo-skip',
     /<when condition="@\(Convert\.ToString\(context\.Variables\["aforo-skip"\]\) != "true"\)">\s*<choose>/.test(src));
-// 2.3.0 (G348): both event bodies are built into aforo-event-batch inside the
+// 2.3.0 (G348): the event body is built into aforo-event-batch inside the
 // gate; ONE send after the gate posts it (direct mode) and nothing else
 // does. The batch is cleared at the top, so only a body built inside the
-// gate can reach the send.
+// gate can reach the send. 2.6.0: one body for every product type (there
+// were two, standard and MCP).
 eq('exactly one outbound send', (src.match(/<send-one-way-request /g) || []).length, 1);
+const BODY_MARK = '<set-variable name="aforo-event-batch" value="@{';
+const body = src.slice(src.indexOf(BODY_MARK), src.indexOf('}" />', src.indexOf(BODY_MARK)));
 {
     const gateAt = src.indexOf('context.Variables["aforo-skip"]) != "true"');
-    const bodyAts = [];
-    let at = -1;
-    while ((at = src.indexOf('<set-variable name="aforo-event-batch" value="@{', at + 1)) !== -1) bodyAts.push(at);
-    const gateEnd = src.indexOf('<send-one-way-request ');
-    check('both event bodies are built inside the gate', bodyAts.length === 2 && gateAt !== -1 && bodyAts.every(function (b) { return b > gateAt && b < gateEnd; }));
+    const bodyAt = src.indexOf(BODY_MARK);
+    eq('one event body', (src.match(/<set-variable name="aforo-event-batch" value="@\{/g) || []).length, 1);
+    check('the event body is built inside the gate', gateAt !== -1 && bodyAt > gateAt && bodyAt < src.indexOf('<send-one-way-request '));
     check('aforo-skip is computed before the gate', src.indexOf('<set-variable name="aforo-skip"') < gateAt);
 }
-eq('executionStatus added in both send bodies', (src.match(/Add\("executionStatus"/g) || []).length, 2);
-eq('occurredAt is ISO-8601 in both send bodies',
-    (src.match(/new JProperty\("occurredAt", DateTime\.UtcNow\.ToString\("o"\)\)/g) || []).length, 2);
+eq('executionStatus added once, in the body', (src.match(/Add\("executionStatus"/g) || []).length, 1);
+check('executionStatus comes from the outcome table', body.indexOf('GetValueOrDefault("aforo-execution-status", "")') !== -1);
+eq('occurredAt is ISO-8601', (src.match(/new JProperty\("occurredAt", DateTime\.UtcNow\.ToString\("o"\)\)/g) || []).length, 1);
 check('idempotency key base is the request id (Rule #21)',
     src.indexOf('<set-variable name="aforo-idempotency-key-base" value="@(context.RequestId.ToString())" />') !== -1);
 eq('idempotency key base computed once', (src.match(/name="aforo-idempotency-key-base"/g) || []).length, 1);
 {
-    const keys = src.match(/new JProperty\("idempotencyKey",[\s\S]*?\),\s*new JProperty\("occurredAt"/g) || [];
-    eq('two idempotency keys', keys.length, 2);
-    check('no clock or random in an idempotency key',
-        keys.every(function (k) { return !/UtcNow|NewGuid|Random|Ticks/.test(k.replace(/new JProperty\("occurredAt"$/, '')); }));
-    check('both keys derive from the frozen base',
-        keys.every(function (k) { return k.indexOf('"aforo-idempotency-key-base"') !== -1; }));
+    // Same keys as before 2.6.0: the base for a plain call, "mcp:" + base + ":" + tool for a tool call.
+    check('the key is read from the frozen base',
+        body.indexOf('var key = Convert.ToString(context.Variables["aforo-idempotency-key-base"]);') !== -1);
+    check('idempotency key: base, or mcp:<base>:<tool> for a tool call',
+        body.indexOf('new JProperty("idempotencyKey", tool.Length > 0 ? "mcp:" + key + ":" + tool : key)') !== -1);
+    check('no clock or random in the idempotency key', !/UtcNow|NewGuid|Random|Ticks/.test(body.slice(0, body.indexOf('new JProperty("occurredAt"'))));
 }
 {
     // APIM substitutes {{name}} in the policy text and refuses to save a
@@ -530,41 +724,51 @@ eq('idempotency key base computed once', (src.match(/name="aforo-idempotency-key
 }
 {
     // Gate order inside the aforo-skip gate: OPTIONS, no customer, product
-    // type that can't be sent, MCP send, unusable metric, standard send.
+    // type that can't be sent, an agent / session / trace that can't be
+    // used, unusable metric, the event.
     const order = [
         '<when condition="@(context.Request.Method == "OPTIONS")">',
         '<when condition="@(Convert.ToString(context.Variables["aforo-event-customer"]).Length == 0)">',
         '<when condition="@(Convert.ToString(context.Variables["aforo-event-product-type"]).Length == 0)">',
-        '<when condition="@(Convert.ToString(context.Variables["aforo-mcp-call"]).Length > 0)">',
+        '<when condition="@(Convert.ToString(context.Variables["aforo-event-ids"]).StartsWith("!"))">',
         '<when condition="@(Convert.ToString(context.Variables["aforo-event-metric"]).Length == 0)">',
         '<otherwise>',
     ].map(function (m) { return src.indexOf(m); });
     check('every not-metered gate is present', order.every(function (i) { return i !== -1; }), order.join(','));
     check('gates run in order', order.every(function (i, n) { return n === 0 || order[n - 1] < i; }), order.join(','));
-    const firstBody = src.indexOf('<set-variable name="aforo-event-batch" value="@{');
-    check('OPTIONS, no-customer and product-type gates come before the first body',
-        order[0] < firstBody && order[1] < firstBody && order[2] < firstBody);
-    const sends = src.split('<set-variable name="aforo-event-batch" value="@{').slice(1).map(function (s) { return s.slice(0, s.indexOf('}" />')); });
-    check('MCP body sits in the MCP branch, standard body in <otherwise>',
-        firstBody > order[3] && firstBody < order[4]
-        && src.lastIndexOf('<set-variable name="aforo-event-batch" value="@{') > order[5]);
-    sends.forEach(function (s, n) {
-        check('body ' + n + ': customerId is the resolved customer',
-            s.indexOf('new JProperty("customerId", Convert.ToString(context.Variables["aforo-event-customer"]))') !== -1);
-        check('body ' + n + ': top-level productType', /new JProperty\("productType",/.test(s));
-        check('body ' + n + ': no subscription key', !/Subscription\??\.Key/.test(s));
-    });
+    check('the body sits in <otherwise>, after every gate', src.indexOf(BODY_MARK) > order[5]);
+    check('the ids gate traces why', src.indexOf('<message>@("Not metered: " + Convert.ToString(context.Variables["aforo-event-ids"]).Substring(1))</message>') !== -1);
+    check('body: customerId is the resolved customer',
+        body.indexOf('new JProperty("customerId", Convert.ToString(context.Variables["aforo-event-customer"]))') !== -1);
+    check('body: metricName is the resolved metric',
+        body.indexOf('new JProperty("metricName", Convert.ToString(context.Variables["aforo-event-metric"]))') !== -1);
+    check('body: top-level productType is the resolved type',
+        body.indexOf('new JProperty("productType", Convert.ToString(context.Variables["aforo-event-product-type"]))') !== -1);
+    check('body: no subscription key', !/Subscription\??\.Key/.test(body));
+    check('body: agentId, sessionId and traceId only from aforo-event-ids',
+        body.indexOf('var ids = Convert.ToString(context.Variables["aforo-event-ids"]).Split(\'\\n\');') !== -1
+        && body.indexOf('if (ids[1].Length > 0) { e.Add("agentId", ids[1]); }') !== -1
+        && body.indexOf('if (ids[2].Length > 0) { e.Add("sessionId", ids[2]); }') !== -1
+        && body.indexOf('if (ids[3].Length > 0) { e.Add("traceId", ids[3]); }') !== -1
+        && (body.match(/"(agentId|sessionId|traceId)"/g) || []).length === 3);
+    check('body: the client\'s traceparent never sets the product type (2.6.0, as Kong)', body.indexOf('"AGENTIC_API"') === -1);
+    check('body: the client\'s trace headers still travel in event.trace, for correlation',
+        ['traceparent', 'tracestate', 'x-trace-id', 'x-request-id'].every(function (h) {
+            return body.indexOf('context.Request.Headers.GetValueOrDefault("' + h + '", (string)null)') !== -1;
+        }));
+    check('body: a tool call adds toolName, executionDurationMs and the MCP product id',
+        /if \(tool\.Length > 0\) \{[\s\S]*e\.Add\("toolName", tool\);[\s\S]*e\.Add\("executionDurationMs", latencyMs\);[\s\S]*"productId"[\s\S]*\} else \{/.test(body));
+    check('body: other calls keep the HTTP metadata',
+        /\} else \{[\s\S]*new JProperty\("subscription", context\.Subscription != null \? context\.Subscription\.Id : ""\)[\s\S]*new JProperty\("operation"/.test(body));
     {
         const send = src.slice(src.indexOf('<send-one-way-request '), src.indexOf('</send-one-way-request>'));
         check('send: X-API-Key only', send.indexOf('<set-header name="X-API-Key"') !== -1
             && send.indexOf('X-Tenant-Id') === -1 && send.indexOf('Authorization') === -1);
     }
-    check('standard send uses the resolved metric',
-        sends[1].indexOf('new JProperty("metricName", Convert.ToString(context.Variables["aforo-event-metric"]))') !== -1);
-    check('MCP send keeps the MCP metric', sends[0].indexOf('new JProperty("metricName", "mcp_server.tool_invocations")') !== -1);
-    check('MCP key is the frozen base plus the tool name',
-        /"mcp:" \+ context\.Variables\.GetValueOrDefault\("aforo-idempotency-key-base", ""\) \+\s*":" \+ toolName\)/.test(sends[0]));
-    check('traceparent still classifies AGENTIC_API', sends[1].indexOf('? "AGENTIC_API" : Convert.ToString(context.Variables["aforo-event-product-type"])') !== -1);
+    check('the decision variables are set in order, before the gate',
+        ['aforo-event-customer', 'aforo-configured-type', 'aforo-mcp-call', 'aforo-event-product-type', 'aforo-event-metric', 'aforo-event-ids']
+            .map(function (v) { return src.indexOf('<set-variable name="' + v + '"'); })
+            .every(function (i, n, all) { return i !== -1 && (n === 0 || all[n - 1] < i) && i < order[0]; }));
 }
 {
     // The optional fragments: same identity rule, no secret as customer,
@@ -574,7 +778,12 @@ eq('idempotency key base computed once', (src.match(/name="aforo-idempotency-key
         const code = t.slice(t.indexOf('\n<fragment>'));
         check(f + ': skips OPTIONS', code.indexOf('context.Request.Method != "OPTIONS"') !== -1);
         check(f + ': sends X-API-Key and no X-Tenant-Id', code.indexOf('<set-header name="X-API-Key"') !== -1 && code.indexOf('X-Tenant-Id') === -1);
-        check(f + ': customer never from Subscription.Key or User.Id', !/Subscription\??\.Key|User\??\.Id/.test(code));
+        check(f + ': customer never from Subscription.Key', !/Subscription\??\.Key/.test(code));
+        // 2.6.0: the APIM user only when Aforo provisioned it ("aforo-" + customer id), never a raw user id.
+        eq(f + ': User.Id read once, guarded', (code.match(/User\??\.Id/g) || []).join(' '), 'User.Id');
+        check(f + ': User.Id only behind the aforo- prefix',
+            code.indexOf('var u = context.User != null ? context.User.Id : "";') !== -1
+            && code.indexOf('else if (u.StartsWith("aforo-", StringComparison.Ordinal) && u.Length > 6 && u.Length <= 70) { c = u.Substring(6); }') !== -1);
         const refs = Array.from(new Set(code.match(/\{\{[^}]*\}\}/g) || []));
         eq(f + ': the only Named Value referenced is the API key', refs.join(' '), '{{aforo-api-key}}');
         const marker = code.match(/<set-variable name="(aforo-(?:compound|preflight)-customer)" value="/)[1];
@@ -584,6 +793,10 @@ eq('idempotency key base computed once', (src.match(/name="aforo-idempotency-key
         eq(f + ': empty variable -> none', run(fn, { subscription: 'sub-1', vars: { 'aforo-customer-id': '' } }), '');
         eq(f + ': nothing -> none', run(fn, {}), '');
         eq(f + ': over 64 characters -> none', run(fn, { subscription: 'c'.repeat(65) }), '');
+        eq(f + ': Aforo user -> its customer (the one aforo-metering bills)', run(fn, { user: 'aforo-' + CUST, subscription: 'sub-1' }), CUST);
+        eq(f + ': variable wins over the Aforo user', run(fn, { user: 'aforo-' + CUST, vars: { 'aforo-customer-id': 'cust_1' } }), 'cust_1');
+        eq(f + ': another user -> subscription id', run(fn, { user: '1', subscription: 'sub-1' }), 'sub-1');
+        eq(f + ': same customer as aforo-metering', run(fn, { user: 'aforo-' + CUST, subscription: 'sub-1' }), run(customerFn, { user: 'aforo-' + CUST, subscription: 'sub-1' }));
     });
     const compound = fs.readFileSync(path.join(__dirname, '..', 'compound-metering-policy-fragment.xml'), 'utf8');
     check('compound correlationId is the request id (Rule #21)',
@@ -599,6 +812,13 @@ eq('idempotency key base computed once', (src.match(/name="aforo-idempotency-key
     // 2.3.0: the call carries the Aforo API key (G350), so aforo-api-key is the one Named Value.
     check('margin guard references no Named Value but the API key', (mgCode.match(/\{\{[^}]*\}\}/g) || []).every(function (r) { return r === '{{aforo-api-key}}'; }));
     check('margin guard does not index a variable that may be absent', mgCode.indexOf('context.Variables["aforo-margin-guard-url"]') === -1);
+    {
+        const mgCustomer = compile('mgCustomerId', mg);
+        eq('margin guard: Aforo user -> the customer aforo-metering bills', run(mgCustomer, { user: 'aforo-' + CUST, subscription: 'sub-1' }), CUST);
+        eq('margin guard: variable wins', run(mgCustomer, { user: 'aforo-' + CUST, vars: { 'aforo-customer-id': 'cust_1' } }), 'cust_1');
+        eq('margin guard: another user -> subscription id', run(mgCustomer, { user: '1', subscription: 'sub-1' }), 'sub-1');
+        eq('margin guard: nothing -> none', run(mgCustomer, {}), '');
+    }
     check('margin guard escapes the customer id in the URL', (mgCode.match(/Uri\.EscapeDataString/g) || []).length === 1);
     check('margin guard calls the public key-authenticated check', mgCode.indexOf('"/api/v1/margin-guard/quick-check?scopeType=CUSTOMER&scopeId="') !== -1);
     check('margin guard never calls the internal path', mgCode.indexOf('/internal/') === -1);
@@ -665,6 +885,51 @@ fs.readdirSync(path.join(__dirname, '..')).filter(function (f) { return f.endsWi
     check(f + ': uploaded body fits the Consumption tier (16 KiB), is ' + Buffer.byteLength(uploaded),
         Buffer.byteLength(uploaded) <= CONSUMPTION_POLICY_LIMIT);
 });
+// validate-jwt takes only the attributes Microsoft documents
+// (validate-jwt-policy, "Attributes"). An unknown one is not refused: a live
+// APIM saved clock-skew-seconds="30" (2 Dec 2026), and the allowance was 0.
+{
+    const VALIDATE_JWT_ATTRIBUTES = ['header-name', 'query-parameter-name', 'token-value', 'failed-validation-httpcode',
+        'failed-validation-error-message', 'require-expiration-time', 'require-scheme', 'require-signed-tokens',
+        'clock-skew', 'output-token-variable-name'];
+    let elements = 0;
+    fs.readdirSync(path.join(__dirname, '..')).filter(function (f) { return f.endsWith('.xml'); }).forEach(function (f) {
+        const text = fs.readFileSync(path.join(__dirname, '..', f), 'utf8');
+        const code = text.slice(text.indexOf('\n<fragment>')).replace(/<!--[\s\S]*?-->/g, '');
+        (code.match(/<validate-jwt\b[^>]*>/g) || []).forEach(function (el) {
+            elements++;
+            const unknown = (el.match(/[\w-]+(?==")/g) || []).filter(function (a) { return VALIDATE_JWT_ATTRIBUTES.indexOf(a) === -1; });
+            eq(f + ': validate-jwt uses only documented attributes', unknown.join(','), '');
+        });
+    });
+    check('validate-jwt found in the fragments', elements > 0, String(elements));
+    // APIM also wants validate-jwt's children in the order of Microsoft's policy
+    // statement; a live APIM refused <audiences> after <issuers> (2 Dec 2026):
+    // "invalid child element 'audiences'. ... expected: 'required-claims'".
+    const VALIDATE_JWT_ORDER = ['openid-config', 'issuer-signing-keys', 'decryption-keys', 'audiences', 'issuers', 'required-claims'];
+    fs.readdirSync(path.join(__dirname, '..')).filter(function (f) { return f.endsWith('.xml'); }).forEach(function (f) {
+        const text = fs.readFileSync(path.join(__dirname, '..', f), 'utf8');
+        const code = text.slice(text.indexOf('\n<fragment>')).replace(/<!--[\s\S]*?-->/g, '');
+        (code.match(/<validate-jwt\b[^>]*>[\s\S]*?<\/validate-jwt>/g) || []).forEach(function (el) {
+            const inner = el.slice(el.indexOf('>') + 1, el.lastIndexOf('</validate-jwt>'));
+            const children = [];
+            let depth = 0;
+            (inner.match(/<\/?[\w-]+[^>]*?\/?>/g) || []).forEach(function (tag) {
+                const name = tag.match(/^<\/?([\w-]+)/)[1];
+                if (tag.startsWith('</')) { depth--; return; }
+                if (depth === 0) { children.push(name); }
+                if (!tag.endsWith('/>')) { depth++; }
+            });
+            const at = children.map(function (c) { return VALIDATE_JWT_ORDER.indexOf(c); });
+            check(f + ': validate-jwt children are ones APIM knows', at.every(function (i) { return i !== -1; }), children.join(','));
+            check(f + ': validate-jwt children in APIM\'s order (' + VALIDATE_JWT_ORDER.join(' > ') + ')',
+                at.every(function (i, n) { return n === 0 || i > at[n - 1]; }), children.join(','));
+        });
+    });
+    const jwtText = fs.readFileSync(path.join(__dirname, '..', 'jwt-validation-policy.xml'), 'utf8');
+    const jwt = jwtText.slice(jwtText.indexOf('\n<fragment>')).replace(/<!--[\s\S]*?-->/g, '');
+    check('jwt-validation: 30 seconds of clock skew', /<validate-jwt\b[^>]*\sclock-skew="30"/.test(jwt));
+}
 check('nested legacy fragment is gone', !fs.existsSync(path.join(__dirname, '..', 'mcp-policy-fragment.xml')));
 {
     // The explanatory header is not uploaded, so it must end right before <fragment>.
@@ -698,8 +963,8 @@ section('G348 delivery mode', function () {
     eq('delivery: non-string -> direct', run(deliveryFn, { vars: { 'aforo-delivery-mode': 7 } }), 'direct');
     eq('delivery: null -> direct', run(deliveryFn, { vars: { 'aforo-delivery-mode': null } }), 'direct');
 
-    eq('one outbound send, shared by both event shapes', (src.match(/<send-one-way-request /g) || []).length, 1);
-    eq('both event bodies are built into aforo-event-batch', (src.match(/<set-variable name="aforo-event-batch" value="@\{/g) || []).length, 2);
+    eq('one outbound send', (src.match(/<send-one-way-request /g) || []).length, 1);
+    eq('the event body is built into aforo-event-batch (one body since 2.6.0)', (src.match(/<set-variable name="aforo-event-batch" value="@\{/g) || []).length, 1);
     const sendAt = src.indexOf('<send-one-way-request ');
     const sendBlock = src.slice(src.lastIndexOf('<when', sendAt), src.indexOf('</send-one-way-request>') + 23);
     check('the send is skipped in eventhub mode',
@@ -902,7 +1167,7 @@ section('G351 margin guard breaker', function () {
     check('mg answer: 4xx except 408 / 429 is REFUSED, not UNAVAILABLE',
         mgc.indexOf('if (r.StatusCode >= 400 && r.StatusCode < 500 && r.StatusCode != 408 && r.StatusCode != 429) { return "REFUSED:" + r.StatusCode; }') !== -1
         && mgc.indexOf('REFUSED') < mgc.indexOf('if (r.StatusCode != 200) { return "UNAVAILABLE"; }'));
-    check('mg answer: a refusal is traced', mgc.indexOf('<trace source="aforo-margin-guard" severity="warning">') !== -1);
+    check('mg answer: a refusal is traced', mgc.indexOf('<trace source="aforo-margin-guard" severity="error">') !== -1);
     const custFn = compile('mgCustomerId', t);
     const meterCust = compile('aforo-event-customer', src);
     [
@@ -1052,7 +1317,7 @@ section('G349 JWT keys from an OpenID discovery document', function () {
     check('jwt: the issuer is still checked', code.indexOf('<issuer>{{aforo-jwt-issuer}}</issuer>') !== -1);
     eq('jwt: references exactly its documented Named Values',
         Array.from(new Set(code.match(/\{\{[^}]*\}\}/g) || [])).sort().join(' '),
-        '{{aforo-api-key}} {{aforo-jwt-issuer}} {{aforo-openid-config-url}} {{aforo-org-service-url}} {{aforo-tenant-id}}');
+        '{{aforo-api-key}} {{aforo-jwt-audience}} {{aforo-jwt-issuer}} {{aforo-openid-config-url}} {{aforo-org-service-url}} {{aforo-tenant-id}}');
     const docUrl = 'https://org.aforo.ai/.well-known/openid-configuration';
     check('jwt header: names the discovery document URL', t.slice(0, t.indexOf('\n<fragment>')).indexOf(docUrl) !== -1);
     const readme = fs.readFileSync(path.join(__dirname, '..', 'README.md'), 'utf8');
@@ -1062,6 +1327,42 @@ section('G349 JWT keys from an OpenID discovery document', function () {
     check('user guide: creates aforo-openid-config-url with the discovery document',
         guide.indexOf('nv aforo-openid-config-url "' + docUrl + '"') !== -1);
     check('user guide: never asks for a JWKS URL in a Named Value', !/nv aforo-[a-z-]+ "[^"]*jwks\.json"/.test(guide) && guide.indexOf('nv aforo-jwks-uri') === -1);
+});
+
+// Patterns a live APIM refused when outbound-policy.xml was imported (G348,
+// 1 Dec 2026): an if without braces in an expression, and a trace severity
+// other than verbose / information / error. outbound-policy.xml itself is
+// fixed and tested separately (2.4.1).
+section('APIM refuses: if without braces, unknown trace severity', function () {
+    const dir = path.join(__dirname, '..');
+    const files = fs.readdirSync(dir).filter(function (f) { return /\.xml$/.test(f) && f !== 'outbound-policy.xml'; });
+    check('the policy files are found', files.length >= 6, files.join(' '));
+    files.forEach(function (f) {
+        const code = codeOf(readPolicy(f)).replace(/<!--[\s\S]*?-->/g, '');
+        const bare = [];
+        const re = /\b(?:if|for|foreach|while) ?\(/g;
+        for (let m = re.exec(code); m; m = re.exec(code)) {
+            const end = closeOf(code, m.index + m[0].length - 1);
+            if (!/^\s*\{/.test(code.slice(end))) bare.push(code.slice(m.index, end + 20).replace(/\s+/g, ' '));
+        }
+        (code.match(/\belse\b(?!\s*(?:\{|if\b))[^\n]{0,30}/g) || []).forEach(function (t) { bare.push(t); });
+        eq(f + ': every if / else / loop has braces', bare.join(' | '), '');
+        eq(f + ': trace severities are ones APIM knows',
+            (code.match(/severity="[^"]*"/g) || []).filter(function (t) { return !/"(?:verbose|information|error)"/.test(t); }).join(' '), '');
+    });
+});
+
+// G326: a token minted for another service of the same tenant is refused.
+section('G326 JWT audience is required', function () {
+    const code = codeOf(readPolicy('jwt-validation-policy.xml')).replace(/<!--[\s\S]*?-->/g, '');
+    const validate = code.slice(code.indexOf('<validate-jwt'), code.indexOf('</validate-jwt>'));
+    eq('jwt: the audience is checked by validate-jwt, from the Named Value',
+        (validate.match(/<audiences>\s*<audience>([^<]*)<\/audience>\s*<\/audiences>/) || [])[1], '{{aforo-jwt-audience}}');
+    eq('jwt: one audiences element', (code.match(/<audiences>/g) || []).length, 1);
+    const readme = fs.readFileSync(path.join(__dirname, '..', 'README.md'), 'utf8');
+    const guide = fs.readFileSync(path.join(__dirname, '..', 'USER_GUIDE.md'), 'utf8');
+    check('README: aforo-jwt-audience is documented', readme.indexOf('| `aforo-jwt-audience` (2.5.0) | `https://api.aforo.ai`') !== -1);
+    check('user guide: creates aforo-jwt-audience', guide.indexOf('nv aforo-jwt-audience "https://api.aforo.ai"') !== -1);
 });
 
 // G348: the documented install is Event Hub delivery; direct is the opt-in.
@@ -1078,7 +1379,10 @@ section('G348 Event Hub delivery is the documented default', function () {
     check('README install: the default includes aforo-metering-eventhub after aforo-metering',
         ehSteps.indexOf('<include-fragment fragment-id="aforo-metering" />') !== -1
         && ehSteps.indexOf('<include-fragment fragment-id="aforo-metering" />') < ehSteps.indexOf('<include-fragment fragment-id="aforo-metering-eventhub" />'));
-    check('README install: says the one-click deploy installs direct delivery', install.indexOf('It installs direct delivery') !== -1);
+    check('README install: one-click picks Event Hub delivery when aforo-metering-logger exists, direct otherwise',
+        install.indexOf('**The logger `aforo-metering-logger` exists**') !== -1
+        && install.indexOf('**No such logger:** direct delivery') !== -1
+        && install.indexOf('It installs direct delivery') === -1);
     const guide = fs.readFileSync(path.join(__dirname, '..', 'USER_GUIDE.md'), 'utf8');
     eq('user guide: both policy examples set eventhub mode', (guide.match(/<set-variable name="aforo-delivery-mode" value="eventhub" \/>/g) || []).length, 2);
     eq('user guide: both policy examples include aforo-metering-eventhub', (guide.match(/<include-fragment fragment-id="aforo-metering-eventhub" \/>/g) || []).length, 2);
@@ -1108,6 +1412,371 @@ section('W6.3 review: pre-flight DENY cache window', function () {
     const code = codeOf(readPolicy('preflight-quota-policy-fragment.xml'));
     check('preflight: no retryAfterMs -> 5 s', code.indexOf('long ms = raw != null && raw.Type == JTokenType.Integer ? (long)raw : 5000;') !== -1);
     check('preflight: DENY capped at 60 s', code.indexOf('if (seconds > 60) { seconds = 60; }') !== -1 && code.indexOf('3600') === -1);
+});
+
+// What a live APIM instance refused in 2.4.0 (G348 run, 1 Dec 2026). The mock
+// context cannot see these: they are APIM's own compiler and schema rules.
+section('G348 live run: aforo-metering saves on APIM', function () {
+    const code = codeOf(readPolicy('outbound-policy.xml'));
+    const unbraced = [];
+    const re = /\b(?:if|foreach|for|while)\s*\(/g;
+    let m;
+    while ((m = re.exec(code)) !== null) {
+        let depth = 1;
+        let i = re.lastIndex;
+        for (; depth > 0 && i < code.length; i++) {
+            if (code[i] === '(') { depth++; }
+            if (code[i] === ')') { depth--; }
+        }
+        if (!/^\s*\{/.test(code.slice(i))) { unbraced.push(code.slice(m.index, i + 30)); }
+    }
+    eq('metering: every control statement has a { } block', unbraced.join(' | '), '');
+    check('metering: no else without a { } block', !/\belse\b(?!\s*(?:\{|if\b))/.test(code));
+    check('metering: no bare null default on a header lookup (ambiguous overload)',
+        !/Headers\.GetValueOrDefault\("[^"]*",\s*null\)/.test(code));
+    const severities = (code.match(/severity="[^"]*"/g) || []).map(function (x) { return x.slice(10, -1); });
+    check('metering: trace severity is verbose, information or error',
+        severities.length > 0 && severities.every(function (x) { return ['verbose', 'information', 'error'].indexOf(x) !== -1; }),
+        severities.join(','));
+});
+
+// 2.7.0 (live run, 9 Dec 2026): the backend answered X-Aforo-Quantity 526 and
+// 390 on an AI_AGENT product, and both events had quantity 1.
+section('2.7.0: quantity from the upstream X-Aforo-Quantity header', function () {
+    const qFn = compile('aforo-event-quantity');
+    function q(header, vars) {
+        return run(qFn, {
+            respHeaders: header === undefined ? {} : { 'X-Aforo-Quantity': header },
+            vars: Object.assign({ 'aforo-mcp-call': '' }, vars || {}),
+        });
+    }
+    eq('quantity: no header is 1', q(), '1');
+    eq('quantity: 526 tokens', q('526'), '526');
+    eq('quantity: header name is case-insensitive',
+        run(qFn, { respHeaders: { 'x-aforo-quantity': '390' }, vars: { 'aforo-mcp-call': '' } }), '390');
+    eq('quantity: a decimal is kept', q('2.5'), '2.5');
+    eq('quantity: cut to 6 decimals, as the ingestor stores it', q('0.33333333'), '0.333333');
+    eq('quantity: spaces around are trimmed', q(' 42 '), '42');
+    eq('quantity: 14 digits is the most', q('12345678901234'), '12345678901234');
+    ['0', '0.0', '0.0000001', '-5', '+5', 'abc', '1e3', '', '   ', '526.', '.5', '1,000', '123456789012345'].forEach(function (v) {
+        eq('quantity: unusable "' + v + '" is 1', q(v), '1');
+    });
+    eq('quantity: an MCP tool call is always 1', q('526', { 'aforo-mcp-call': 'send_sms' }), '1');
+    eq('quantity: aforo-quantity-header names another header',
+        run(qFn, { respHeaders: { 'X-Tokens': '77', 'X-Aforo-Quantity': '5' }, vars: { 'aforo-mcp-call': '', 'aforo-quantity-header': 'X-Tokens' } }), '77');
+    eq('quantity: aforo-quantity-header none turns it off', q('526', { 'aforo-quantity-header': 'none' }), '1');
+    eq('quantity: a blank aforo-quantity-header is the default', q('9', { 'aforo-quantity-header': '  ' }), '9');
+});
+
+// 2.7.0 (live run, 9 Dec 2026): a tools/call answered 200 with
+// "isError": true was metered SUCCESS. Kong 2.8.5 records ERROR (plugins #37).
+section('2.7.0: an MCP tool that fails inside a 200 is ERROR', function () {
+    const tFn = compile('aforo-tool-status');
+    function t(body, extra) {
+        return run(tFn, Object.assign({
+            status: 200,
+            respHeaders: { 'Content-Type': 'application/json' },
+            respBody: body,
+            vars: { 'aforo-mcp-call': 'send_sms' },
+        }, extra || {}));
+    }
+    eq('tool: result.isError true is ERROR', t('{"jsonrpc":"2.0","id":5,"result":{"content":[{"type":"text","text":"tool failed"}],"isError":true}}'), 'ERROR');
+    eq('tool: result.isError false keeps the HTTP outcome', t('{"jsonrpc":"2.0","id":5,"result":{"isError":false}}'), '');
+    eq('tool: no isError keeps the HTTP outcome', t('{"jsonrpc":"2.0","id":5,"result":{"content":[]}}'), '');
+    eq('tool: a JSON-RPC error is ERROR', t('{"jsonrpc":"2.0","id":5,"error":{"code":-32602,"message":"Invalid params"}}'), 'ERROR');
+    eq('tool: error -32001 is TIMEOUT, as the MCP SDKs send', t('{"jsonrpc":"2.0","id":5,"error":{"code":-32001,"message":"Request timed out"}}'), 'TIMEOUT');
+    eq('tool: an error with no code is ERROR', t('{"jsonrpc":"2.0","id":5,"error":"failed"}'), 'ERROR');
+    eq('tool: not a tool call is never read', t('{"result":{"isError":true}}', { vars: { 'aforo-mcp-call': '' } }), '');
+    eq('tool: a non-2xx answer keeps the HTTP outcome', t('{"result":{"isError":true}}', { status: 500 }), '');
+    eq('tool: a 3xx answer keeps the HTTP outcome', t('{"result":{"isError":true}}', { status: 302 }), '');
+    eq('tool: server-sent events are not read, so they still stream',
+        t('data: {"result":{"isError":true}}', { respHeaders: { 'Content-Type': 'text/event-stream' } }), '');
+    eq('tool: no Content-Type is not read', t('{"result":{"isError":true}}', { respHeaders: {} }), '');
+    eq('tool: an answer of 1,000,000 bytes or more is not read',
+        t('{"result":{"isError":true}}', { respHeaders: { 'Content-Type': 'application/json', 'Content-Length': '1000000' } }), '');
+    eq('tool: a 999,999-byte answer is read',
+        t('{"result":{"isError":true}}', { respHeaders: { 'Content-Type': 'application/json; charset=utf-8', 'Content-Length': '999999' } }), 'ERROR');
+    eq('tool: an answer that is not JSON keeps the HTTP outcome', t('upstream said no'), '');
+    eq('tool: a JSON array answer keeps the HTTP outcome', t('[{"result":{"isError":true}}]'), '');
+    eq('tool: no response object', run(tFn, { noResponse: true, vars: { 'aforo-mcp-call': 'send_sms' } }), '');
+});
+
+// 2.7.0 (live run, 9 Dec 2026): a POST of "this is not json-rpc" to an
+// MCP_SERVER product got 200 from the backend and no event. Kong 2.8.5 and
+// MuleSoft refuse it with 400 and a JSON-RPC error.
+section('2.7.0: a request that is not JSON-RPC 2.0 is refused with 400 (aforo-context)', function () {
+    const gFn = compile('aforo-mcp-invalid', ctxSrc, NV);
+    function g(body) { return run(gFn, { vars: body === undefined ? {} : { 'aforo-mcp-body': body } }); }
+    [
+        '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"send_sms"}}',
+        '{"jsonrpc":"2.0","method":"notifications/initialized"}',
+        '[{"jsonrpc":"2.0","id":1,"method":"tools/list"},{"jsonrpc":"2.0","method":"notifications/initialized"}]',
+        '{"jsonrpc":"2.0","id":7,"result":{}}',
+        '{"jsonrpc":"2.0","id":7,"error":{"code":-32601,"message":"no"}}',
+        '  {"jsonrpc":"2.0","method":"ping"}\n',
+    ].forEach(function (b) { eq('mcp request ok: ' + b.trim(), g(b), ''); });
+    [undefined, '', '   ', 'this is not json-rpc', '{"jsonrpc":', '<xml/>'].forEach(function (b) {
+        eq('mcp request -32700: ' + JSON.stringify(b), g(b), '-32700');
+    });
+    [
+        '[]', '{}', '[[]]', '5', '"text"', 'null',
+        '{"method":"tools/call"}',
+        '{"jsonrpc":"1.0","method":"tools/call"}',
+        '{"jsonrpc":2.0,"method":"tools/call"}',
+        '{"jsonrpc":"2.0"}',
+        '{"jsonrpc":"2.0","id":1}',
+        '[{"jsonrpc":"2.0","method":"ping"},5]',
+    ].forEach(function (b) { eq('mcp request -32600: ' + b, g(b), '-32600'); });
+
+    const guard = ctxSrc.slice(ctxSrc.indexOf('<set-variable name="aforo-mcp-invalid"'));
+    check('mcp request check: only on an MCP_SERVER product, only for POST',
+        ctxSrc.indexOf('<when condition="@(Convert.ToString(context.Variables["aforo-product-type"]) == "MCP_SERVER" && context.Request.Method == "POST")">') !== -1
+        && ctxSrc.indexOf('<when condition="@(Convert.ToString(context.Variables["aforo-product-type"]) == "MCP_SERVER"') < ctxSrc.indexOf('<set-variable name="aforo-mcp-invalid"'));
+    check('mcp request check: comes after the body is captured',
+        ctxSrc.indexOf('<set-variable name="aforo-mcp-body"') < ctxSrc.indexOf('<set-variable name="aforo-mcp-invalid"'));
+    check('mcp request check: answers 400 with a JSON-RPC error and Parse error / Invalid Request',
+        /<return-response>\s*<set-status code="400" reason="Bad Request" \/>/.test(guard)
+        && guard.indexOf('<value>application/json</value>') !== -1
+        && guard.indexOf('\\"error\\":{\\"code\\":" + c + ",\\"message\\":\\"" + (c == "-32700" ? "Parse error" : "Invalid Request")') !== -1);
+});
+
+section('2.7.0: the event takes the quantity and the tool outcome', function () {
+    check('body: quantity from aforo-event-quantity',
+        src.indexOf('new JProperty("quantity", JToken.Parse(Convert.ToString(context.Variables["aforo-event-quantity"])))') !== -1);
+    check('body: no fixed quantity 1 left', src.indexOf('new JProperty("quantity", 1)') === -1);
+    check('body: a tool outcome wins over the HTTP status outcome',
+        /var outcome = Convert\.ToString\(context\.Variables\["aforo-tool-status"\]\);\s*if \(outcome\.Length == 0\) \{ outcome = \(string\)context\.Variables\.GetValueOrDefault\("aforo-execution-status", ""\); \}/.test(src));
+    const gate = src.indexOf('<when condition="@(Convert.ToString(context.Variables["aforo-skip"]) != "true")">');
+    check('both are set after aforo-mcp-call and before the gate',
+        ['aforo-mcp-call', 'aforo-event-quantity', 'aforo-tool-status']
+            .map(function (v) { return src.indexOf('<set-variable name="' + v + '"'); })
+            .every(function (i, n, all) { return i !== -1 && (n === 0 || all[n - 1] < i) && i < gate; }));
+});
+
+// ── 2.8.0: LLM token usage (aforo-metering-sdks contract/LLM-USAGE-SPEC.md) ──
+// RUNS "aforo-compound-llm-event" against tests/llm-fixtures/ (an identical
+// copy of the SDK repo's contract/llm-fixtures) with Newtonsoft shims below.
+section('2.8.0: LLM token usage in the compound fragment', function () {
+    const crypto = require('crypto');
+    const text = readPolicy('compound-metering-policy-fragment.xml');
+    const FX = path.join(__dirname, 'llm-fixtures');
+    const EXPECTED = JSON.parse(fs.readFileSync(path.join(FX, 'expected.json'), 'utf8'));
+    const ORDER = ['INPUT', 'OUTPUT', 'CACHE_READ', 'CACHE_WRITE', 'REASONING'];
+    const NAMES = { INPUT: 'Agent Input Tokens', OUTPUT: 'Agent Output Tokens', CACHE_READ: 'Agent Cache Read Tokens',
+        CACHE_WRITE: 'Agent Cache Write Tokens', REASONING: 'Agent Reasoning Tokens' };
+    const REQUEST_ID = '0f8fad5b-d9cb-469f-a165-70867728950e';
+
+    function uuidV5(name) {
+        const ns = Buffer.from('c8a3a2f44b8e5d399a6b0f6a3c1e7d52', 'hex');
+        const h = crypto.createHash('sha1').update(Buffer.concat([ns, Buffer.from(name, 'utf8')])).digest();
+        h[6] = (h[6] & 0x0f) | 0x50; h[8] = (h[8] & 0x3f) | 0x80;
+        const x = h.subarray(0, 16).toString('hex');
+        return x.slice(0, 8) + '-' + x.slice(8, 12) + '-' + x.slice(12, 16) + '-' + x.slice(16, 20) + '-' + x.slice(20);
+    }
+
+    // Newtonsoft JToken: SelectToken gives null when the path is missing and a
+    // JValue (Type Null) for a JSON null; ToString(Formatting.None) is the
+    // JSON text (a float keeps ".0"); Convert.ToString of a JValue is its value
+    // ("" for null).
+    function typeOf(v) {
+        if (Array.isArray(v)) return 'Array';
+        if (v === null) return 'Null';
+        if (typeof v === 'object') return 'Object';
+        if (typeof v === 'number') return Number.isInteger(v) ? 'Integer' : 'Float';
+        return typeof v === 'string' ? 'String' : 'Boolean';
+    }
+    function tok(v) {
+        if (v === undefined) return null;
+        return {
+            Type: typeOf(v),
+            get First() { return Array.isArray(v) && v.length ? tok(v[0]) : null; },
+            Children: function () { return Array.isArray(v) ? v.map(tok) : []; },
+            SelectToken: function (p) {
+                let cur = v;
+                for (const k of p.split('.')) {
+                    if (cur === null || typeof cur !== 'object' || Array.isArray(cur) || !Object.prototype.hasOwnProperty.call(cur, k)) return null;
+                    cur = cur[k];
+                }
+                return tok(cur);
+            },
+            ToString: function () { return typeof v === 'number' && !Number.isInteger(v) ? String(v) : JSON.stringify(v); },
+            toString: function () { return v === null ? '' : (typeof v === 'string' ? v : JSON.stringify(v)); },
+        };
+    }
+    const JTokenType = { Array: 'Array', Object: 'Object', Integer: 'Integer', Float: 'Float', String: 'String', Null: 'Null' };
+    const JTokenL = { Parse: function (s) { return tok(JSON.parse(s)); } };
+    const withToString = function (o) { Object.defineProperty(o, 'ToString', { value: function () { return JSON.stringify(this); } }); return o; };
+    const JObjectL = { Parse: function (s) { return withToString(JSON.parse(s)); } };
+    const JArrayL = { Parse: function (s) {
+        const a = withToString(JSON.parse(s));
+        Object.defineProperty(a, 'Add', { value: function (x) { this.push(x); } });
+        Object.defineProperty(a, 'Count', { get: function () { return this.length; } });
+        return a;
+    } };
+    const ConvertL = Object.assign({}, Convert, {
+        ToString: function (v) { return v === null || v === undefined ? '' : String(v); },
+        FromBase64String: function (s) {
+            const ns = Buffer.from(s, 'base64');
+            return { Concat: function (b) { return { ToArray: function () { return Buffer.concat([ns, Buffer.from(b)]); } }; } };
+        },
+    });
+    const SystemL = {
+        Text: {
+            Encoding: SystemShim.Text.Encoding,
+            RegularExpressions: { Regex: { Match: function (s, re) {
+                const m = new RegExp(re).exec(s);
+                return { Success: !!m, Groups: m ? m.map(function (g) { return { Value: g === undefined ? '' : g }; }) : [] };
+            } } },
+        },
+        Security: { Cryptography: { SHA1: { Create: function () {
+            return { ComputeHash: function (b) { return crypto.createHash('sha1').update(b).digest(); } };
+        } } } },
+    };
+    const Newtonsoft = { Json: { Formatting: { None: 0 } } };
+    const DateTimeL = { UtcNow: { ToString: function (f) { return f === 'o' ? '2026-12-11T10:15:00.0000000Z' : ''; } } };
+
+    let body = toJs(variableExpression('aforo-compound-llm-event', text));
+    ['=>', '(string)', '(int)', ' is ', ' as ', 'new ', '?.', '??', '$"'].forEach(function (token) {
+        check('aforo-compound-llm-event stays inside the runnable C# subset (no "' + token.trim() + '")',
+            body.replace(/\/\/.*$/gm, '').replace(/"(\\.|[^"\\])*"/g, '""').indexOf(token) === -1);
+    });
+    const fn = new Function('context', 'Convert', 'System', 'JToken', 'JTokenType', 'JObject', 'JArray', 'Newtonsoft', 'DateTime', body);
+    // The backend stands in for a provider: its response ids are trusted
+    // through the operator's list (spec section 5).
+    const BACKEND = 'llm.upstream.test';
+    const VARS = { 'aforo-compound-llm': 'true', 'aforo-compound-enabled': 'true', 'aforo-compound-streaming': '',
+        'aforo-compound-customer': 'cust_42', 'aforo-compound-deliverable': 'true', 'aforo-compound-llm-trusted-hosts': BACKEND };
+    function run(respBody, o) {
+        o = o || {};
+        const ctx = makeContext({ vars: Object.assign({}, VARS, o.vars || {}), respBody: respBody, status: o.status, method: o.method || 'POST',
+            respHeaders: o.respHeaders || { 'Content-Type': 'application/json' } });
+        ctx.RequestId = { ToString: function () { return REQUEST_ID; } };
+        // In the outbound section context.Request.Url is the backend URL.
+        ctx.Request.Url.Host = o.host === undefined ? BACKEND : o.host;
+        const out = fn(ctx, ConvertL, SystemL, JTokenL, JTokenType, JObjectL, JArrayL, Newtonsoft, DateTimeL);
+        return out === '' ? '' : JSON.parse(out);
+    }
+    const fx = function (n) { return fs.readFileSync(path.join(FX, n), 'utf8'); };
+
+    Object.keys(EXPECTED).filter(function (n) { return n.endsWith('.json') && n !== 'expected.json'; }).forEach(function (n) {
+        const exp = EXPECTED[n];
+        const ev = run(fx(n));
+        check(n + ': an event', ev !== '');
+        if (ev === '') return;
+        const want = ORDER.filter(function (t) { return exp.tokens[t] > 0; })
+            .map(function (t) { return { metricName: NAMES[t], quantity: exp.tokens[t], unit: 'tokens', tokenType: t }; });
+        eq(n + ': disjoint measurements in spec order', JSON.stringify(ev.measurements), JSON.stringify(want));
+        eq(n + ': correlationId = v5(provider:responseId)', ev.correlationId, uuidV5(exp.provider + ':' + exp.responseId));
+        eq(n + ': model, provider, customer', [ev.model, ev.provider, ev.customerId].join('|'), [exp.model, exp.provider, 'cust_42'].join('|'));
+        const md = { llm_api: exp.api, response_id: exp.responseId, stream: n === 'gemini-stream-array.json' };
+        if (exp.serviceTier) md.service_tier = exp.serviceTier;
+        eq(n + ': only the spec\'s metadata keys', JSON.stringify(ev.metadata), JSON.stringify(md));
+        eq(n + ': productType API by default (the ingestor refuses an event without one)', ev.productType, 'API');
+        eq(n + ': occurredAt ISO-8601', ev.occurredAt, '2026-12-11T10:15:00.0000000Z');
+    });
+    eq('the spec\'s test vector (openai)', run(fx('openai-chat.json')).correlationId, '55a1e42a-3d95-5321-bd4c-9f9fcb9c6208');
+    eq('the spec\'s test vector (anthropic)', run(fx('anthropic-messages.json')).correlationId, 'f3a8fb4e-c7c7-57a5-92df-909874309484');
+    eq('the spec\'s test vector (google)', run(fx('gemini-generate.json')).correlationId, '2bc8dc11-8970-5d68-9d0b-f09bf4d6600d');
+
+    // Gates: off unless asked for, and only where the compound event would be sent.
+    const chat = fx('openai-chat.json');
+    eq('aforo-compound-llm unset: nothing', run(chat, { vars: { 'aforo-compound-llm': undefined } }), '');
+    eq('aforo-compound-llm "false": nothing', run(chat, { vars: { 'aforo-compound-llm': 'false' } }), '');
+    eq('fragment not enabled: nothing', run(chat, { vars: { 'aforo-compound-enabled': 'false' } }), '');
+    eq('a stream (body not read): nothing', run(chat, { vars: { 'aforo-compound-streaming': 'text/event-stream' } }), '');
+    eq('OPTIONS: nothing', run(chat, { method: 'OPTIONS' }), '');
+    eq('no customer: nothing', run(chat, { vars: { 'aforo-compound-customer': '' } }), '');
+    eq('nowhere to deliver: nothing', run(chat, { vars: { 'aforo-compound-deliverable': 'false' } }), '');
+    [301, 400, 429, 500].forEach(function (s) { eq('status ' + s + ': nothing', run(chat, { status: s }), ''); });
+    eq('not JSON: nothing', run('<html>'), '');
+    eq('a JSON-RPC answer: nothing', run('{"jsonrpc":"2.0","id":1,"result":{}}'), '');
+    eq('an OpenAI error body: nothing', run('{"error":{"message":"bad"}}'), '');
+    eq('usage null: nothing', run('{"object":"chat.completion","usage":null}'), '');
+    eq('all counts zero: nothing', run('{"object":"chat.completion","usage":{"prompt_tokens":0,"completion_tokens":0}}'), '');
+    eq('a JSON array that is not Gemini: nothing', run('[{"a":1},{"b":2}]'), '');
+    eq('an empty array: nothing', run('[]'), '');
+
+    // The mapping's edges, as in the SDKs.
+    const odd = run(JSON.stringify({ id: 'chatcmpl-x', object: 'chat.completion', model: 'gpt-4.1', usage: {
+        prompt_tokens: 10, completion_tokens: 5.9, prompt_tokens_details: { cached_tokens: 12, cache_write_tokens: null },
+        completion_tokens_details: { reasoning_tokens: '2' } } }));
+    eq('cached above prompt: INPUT 0, CACHE_READ kept; 5.9 rounds down; "2" reads 2',
+        JSON.stringify(odd.measurements.map(function (m) { return m.tokenType + '=' + m.quantity; })), '["OUTPUT=3","CACHE_READ=12","REASONING=2"]');
+    eq('negative and text counts read 0', run('{"object":"chat.completion","usage":{"prompt_tokens":-4,"completion_tokens":"x"}}'), '');
+    // Newtonsoft reads 1e3 as the Float 1000.0 ("1000.0"): 1000, as the SDKs.
+    const exp3 = run('{"object":"chat.completion","usage":{"prompt_tokens":-4,"prompt_tokens_details":{"cached_tokens":1e3}}}');
+    eq('an exponent count is read; INPUT floors at 0', JSON.stringify(exp3.measurements.map(function (m) { return m.tokenType + '=' + m.quantity; })), '["CACHE_READ=1000"]');
+    const noId = run('{"object":"chat.completion","model":null,"usage":{"prompt_tokens":3}}');
+    eq('no response id: correlationId = context.RequestId (Rule 21)', noId.correlationId, REQUEST_ID);
+    eq('model null: no model, no response_id', [noId.model, noId.metadata.response_id].join('|'), '|');
+    const long = run(JSON.stringify({ id: 'r'.repeat(140), object: 'response', model: 'm'.repeat(140), usage: { input_tokens: 1 } }));
+    eq('model and response id cut to 128', [long.model.length, long.metadata.response_id.length].join(','), '128,128');
+    eq('the id is hashed whole before the cut', long.correlationId, uuidV5('openai:' + 'r'.repeat(140)));
+
+    // Settings.
+    const hdr = run(chat, { respHeaders: { 'Content-Type': 'application/json', 'X-Aforo-Model-Provider': ' azure-openai ' } });
+    eq('provider from x-aforo-model-provider', hdr.provider, 'azure-openai');
+    eq('the correlation id keeps the API provider (dedupes with the SDK wrapper)', hdr.correlationId, '55a1e42a-3d95-5321-bd4c-9f9fcb9c6208');
+    const names = run(chat, { vars: { 'aforo-compound-llm-metrics': 'INPUT=LLM In; output = LLM Out ;BOGUS=x;CACHE_READ=;=y' } });
+    eq('aforo-compound-llm-metrics overrides named types only',
+        JSON.stringify(names.measurements.map(function (m) { return m.metricName; })), '["LLM In","LLM Out","Agent Cache Read Tokens","Agent Reasoning Tokens"]');
+    eq('aforo-compound-llm-product-type, trimmed and upper-cased', run(chat, { vars: { 'aforo-compound-llm-product-type': ' api ' } }).productType, 'API');
+    eq('aforo-compound-llm-product-type none: the default, API', run(chat, { vars: { 'aforo-compound-llm-product-type': 'none' } }).productType, 'API');
+
+    // Spec section 5: only the providers' own response ids key the event.
+    // An OpenAI-compatible server may reuse ids (old Ollama: chatcmpl-0..998)
+    // and the ingestor would drop a later call as a duplicate.
+    const untrusted = { 'aforo-compound-llm-trusted-hosts': undefined };
+    const un = run(chat, { host: 'localhost', vars: untrusted });
+    eq('untrusted backend: correlationId = context.RequestId', un.correlationId, REQUEST_ID);
+    eq('untrusted backend: the response id is still sent', un.metadata.response_id, 'chatcmpl-AFX1fixture0001');
+    eq('the operator\'s list is not the default', run(chat, { vars: untrusted }).correlationId, REQUEST_ID);
+    ['api.openai.com', 'API.OpenAI.com', 'myres.openai.azure.com', 'a.b.openai.azure.com', 'x.cognitiveservices.azure.com',
+        'api.anthropic.com', 'generativelanguage.googleapis.com', 'aiplatform.googleapis.com', 'us-central1-aiplatform.googleapis.com'].forEach(function (h) {
+        eq(h + ': a provider\'s own host is trusted', run(chat, { host: h, vars: untrusted }).correlationId, '55a1e42a-3d95-5321-bd4c-9f9fcb9c6208');
+    });
+    ['openai.azure.com', 'evilopenai.azure.com', 'api.openai.com.evil.test', '-aiplatform.googleapis.com', '127.0.0.1'].forEach(function (h) {
+        eq(h + ': not trusted', run(chat, { host: h, vars: untrusted }).correlationId, REQUEST_ID);
+    });
+    eq('the operator\'s list: comma-separated, any case',
+        run(chat, { host: 'ollama.internal', vars: { 'aforo-compound-llm-trusted-hosts': ' other.test , Ollama.Internal ' } }).correlationId,
+        '55a1e42a-3d95-5321-bd4c-9f9fcb9c6208');
+    eq('*.suffix: one or more labels before it', [run(chat, { host: 'llm.corp.test', vars: { 'aforo-compound-llm-trusted-hosts': '*.corp.test' } }).correlationId,
+        run(chat, { host: 'corp.test', vars: { 'aforo-compound-llm-trusted-hosts': '*.corp.test' } }).correlationId].join(','),
+        '55a1e42a-3d95-5321-bd4c-9f9fcb9c6208,' + REQUEST_ID);
+    eq('"*" alone matches nothing', run(chat, { host: 'anything.test', vars: { 'aforo-compound-llm-trusted-hosts': '*' } }).correlationId, REQUEST_ID);
+
+    // Spec section 3, "Recognising an LLM answer (gateways)": the provider's
+    // own markers, else nothing.
+    eq('a ticketing API\'s {"type":"message"} with usage: nothing',
+        run('{"type":"message","id":"tkt_1","usage":{"input_tokens":4,"output_tokens":2}}'), '');
+    eq('Chat-shaped but without object chat.completion: nothing',
+        run('{"id":"x","choices":[],"usage":{"prompt_tokens":5,"completion_tokens":3}}'), '');
+    eq('Anthropic with role assistant: read',
+        JSON.stringify(run('{"type":"message","role":"assistant","id":"msg_r","usage":{"input_tokens":4,"output_tokens":2}}').measurements.map(function (m) { return m.quantity; })),
+        '[4,2]');
+
+    // Spec section 3, "Not yet answered": a background Responses answer
+    // still queued or in progress sends nothing, whatever it carries.
+    ['queued', 'in_progress'].forEach(function (st) {
+        eq('Responses ' + st + ': nothing',
+            run(JSON.stringify({ id: 'resp_bg', object: 'response', status: st, model: 'o4-mini', usage: { input_tokens: 12, output_tokens: 3 } })), '');
+    });
+    eq('Responses completed: read', run(JSON.stringify({ id: 'resp_bg', object: 'response', status: 'completed', model: 'o4-mini',
+        usage: { input_tokens: 12, output_tokens: 3 } })).measurements.length, 2);
+
+    // Wiring.
+    const code = codeOf(text);
+    const at = function (s) { return code.indexOf(s); };
+    check('llm event is set after the gates it reads, before the main choose',
+        at('<set-variable name="aforo-compound-deliverable"') < at('<set-variable name="aforo-compound-llm-event"')
+        && at('<set-variable name="aforo-compound-llm-event"') < at('<choose>'));
+    check('measurements: an LLM answer skips the extraction paths',
+        code.indexOf('if (context.Variables.GetValueOrDefault<string>("aforo-compound-llm-event", "").Length > 0) { return "llm"; }') !== -1);
+    check('event: an LLM answer is the event',
+        /var llm = context\.Variables\.GetValueOrDefault<string>\("aforo-compound-llm-event", ""\);\s*if \(llm\.Length > 0\) \{ return llm; \}/.test(code));
+    check('no prompt or completion text read: no choices / content / candidates text fields',
+        !/SelectToken\("(choices|content|output|candidates|text)/.test(variableExpression('aforo-compound-llm-event', text)));
 });
 
 console.log('\nAzure APIM policy tests: ' + passed + ' passed, ' + failed + ' failed');

@@ -1,6 +1,6 @@
 # Aforo APIM Event Hub forwarder
 
-**Version:** 2.3.2 · Apache-2.0 · ships with `azure-apim` 2.3.2 and, unchanged, 2.4.0
+**Version:** 2.4.0 · Apache-2.0 · ships with `azure-apim` 2.6.0
 
 Event Hub delivery is the default install since `azure-apim` 2.4.0 (G348); direct delivery is the opt-in. In direct mode the APIM policy posts each event with `send-one-way-request`, which has no retry, so an ingest outage, a 5xx or a `429` loses the event. In Event Hub mode the policy writes the event to Azure Event Hubs instead, and this Azure Function reads the hub, sends the events to the Aforo ingestor in batches, and moves its checkpoint only after the ingestor accepted them. While the ingestor is down, events wait in the hub (up to 7 days on the Standard tier) and are sent when it is back.
 
@@ -51,7 +51,7 @@ The API key is sent only as `X-API-Key` and never logged.
                   aforoApiKey='@Microsoft.KeyVault(SecretUri=https://<vault>.vault.azure.net/secrets/aforo-api-key/)'
    ```
 
-   It creates the Event Hubs namespace (SAS keys off), the hub (`aforo-metering`, 4 partitions, 7 days), the consumer group, the APIM logger `aforo-metering-logger`, the Function app (Linux Consumption, Node 20) and both role assignments. With a Key Vault reference, give the Function's identity **Key Vault Secrets User** on the secret.
+   It creates the Event Hubs namespace (SAS keys off), the hub (`aforo-metering`, 4 partitions, 7 days), the consumer group, the APIM logger `aforo-metering-logger`, the Function app (Linux Consumption, Node 22) and both role assignments. With a Key Vault reference, give the Function's identity **Key Vault Secrets User** on the secret.
 
    On a first deployment the logger step can fail with an authorization error (for example `Unauthorized` or `does not have authorization to perform action 'Microsoft.EventHub/namespaces/eventhubs/...'`): the template creates APIM's **Azure Event Hubs Data Sender** role assignment just before the logger, and Azure can take a few minutes to apply a new role assignment. ARM's `dependsOn` already orders the two; it cannot wait for the assignment to take effect. Run the same `az deployment group create` again after a few minutes: everything already created is left as it is and the logger is created. The template has no sleep or deployment script for this on purpose.
 3. Deploy the code: `cd eventhub-forwarder && npm ci --omit=dev && func azure functionapp publish <app>` (or zip deploy).
@@ -92,7 +92,7 @@ Runs against the fault-injecting mock ingestor in `aforo-metering-sdks/mock-inge
 
 ## What this does not cover
 
-- It has not run on Azure yet; the Functions binding and the template are checked by `azure-arm-templates/tests/deny-policy.test.cjs` and by reading, not by a deployment.
+- It has not run on Azure yet. The Functions binding, checkpoints and retries ran in the Azure Functions runtime image with the Event Hubs emulator (`azure-apim` CHANGELOG 2.5.0). The template is checked by `azure-arm-templates/tests/deny-policy.test.cjs` and by reading, not by a deployment; managed identity and the role assignments are not covered.
 - Event Hub retention bounds the outage it can absorb (7 days on Standard).
 - `log-to-eventhub` itself buffers inside APIM; if Event Hubs is unreachable from APIM for long enough, APIM can still drop messages. That is a smaller window than the ingest path, not zero.
-- Linux Consumption is the cheapest plan the template uses; Flex Consumption works too (change the plan resource).
+- The template uses Linux Consumption. Node 22 is the last version that plan gets, and the plan retires on 30 September 2028; Flex Consumption is the replacement (change the plan resource; not tried).

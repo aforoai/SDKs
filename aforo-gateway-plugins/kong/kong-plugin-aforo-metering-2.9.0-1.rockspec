@@ -1,14 +1,14 @@
 package = "kong-plugin-aforo-metering"
-version = "2.8.6-1"
+version = "2.9.0-1"
 
 -- Released from the public repository github.com/aforoai/SDKs, where the plugin
 -- lives in aforo-gateway-plugins/kong/ and is tagged kong-vX.Y.Z. `dir` points
 -- LuaRocks at that subdirectory of the clone, so the module paths below are
 -- relative to this file. From a checkout (either repository), run
--- `luarocks make kong-plugin-aforo-metering-2.8.6-1.rockspec` in this directory.
+-- `luarocks make kong-plugin-aforo-metering-2.9.0-1.rockspec` in this directory.
 source = {
     url = "git+https://github.com/aforoai/SDKs.git",
-    tag = "kong-v2.8.6",
+    tag = "kong-v2.9.0",
     dir = "SDKs/aforo-gateway-plugins/kong",
 }
 
@@ -17,8 +17,10 @@ description = {
     detailed = [[
         Records one usage event per proxied request (HTTP, MCP tools/call,
         gRPC, GraphQL, WebSocket handshake) in Kong's log phase and sends
-        them in batches to the Aforo usage ingestor. Optional access-phase
-        checks: JWT validation, rate limit, pre-flight quota, margin guard.
+        them in batches to the Aforo usage ingestor. Optionally meters LLM
+        provider responses (OpenAI, Anthropic, Gemini) as token usage.
+        Optional access-phase checks: JWT validation, rate limit, pre-flight
+        quota, margin guard.
     ]],
     homepage = "https://github.com/aforoai/SDKs/tree/main/aforo-gateway-plugins/kong",
     license = "Apache-2.0",
@@ -47,5 +49,6 @@ build = {
         ["kong.plugins.aforo-metering.redis-util"]         = "redis-util.lua",
         ["kong.plugins.aforo-metering.event-util"]         = "event-util.lua",
         ["kong.plugins.aforo-metering.event-buffer"]       = "event-buffer.lua",
+        ["kong.plugins.aforo-metering.llm-usage"]          = "llm-usage.lua",
     },
 }

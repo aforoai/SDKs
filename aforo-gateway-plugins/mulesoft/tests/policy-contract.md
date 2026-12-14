@@ -1,11 +1,11 @@
-# MuleSoft policy 3.4.0 — live contract checklist
+# MuleSoft policy 3.5.0 — live contract checklist
 
 `dataweave.test.cjs` runs the policy's DataWeave under the DataWeave CLI, `flow.test.cjs` runs delivery scenarios on those scripts with a stand-in store and ingestor, and `policy.test.cjs` checks the template's structure. None runs a Mule runtime: custom policies need the Enterprise runtime with API Gateway. Run this checklist on a **test API instance** before rolling 3.0.0 out, and after any runtime upgrade.
 
 ## Setup
 
 - A test API instance (a basic-endpoint proxy is enough) whose upstream echoes the request headers and can be told which response headers and status to return, e.g. a small mock that answers `X-Aforo-*` headers from query parameters.
-- `aforo-metering` 3.4.0 applied with `aforo-endpoint`, `aforo-api-key` (scope `usage:ingest`), `aforo-tenant-id` and `aforo-product-id` for a test product; `quota-enabled: true`.
+- `aforo-metering` 3.5.0 applied with `aforo-endpoint`, `aforo-api-key` (scope `usage:ingest`), `aforo-tenant-id` and `aforo-product-id` for a test product; `quota-enabled: true`.
 - Keys from Aforo: `KEY` (subscribed to the product), `KEY_OTHER` (active, another product), `KEY_NONE` (active, `productIds: []`), `KEY_REVOKED`, and for an AI_AGENT / MCP product an agent client secret (48 lowercase hex).
 - Access to the tenant's ingested events in Aforo and to the runtime's log.
 
@@ -85,3 +85,16 @@ Set the runtime's log level for the policy to DEBUG for these: each delivery log
 | 37 | apply the policy with `pending-max-entries` and `pending-ttl-s` left empty, then with 2500 and 120 | the policy deploys both times (the object store attributes render as numbers); with 2500 the limit in line 35's message is 2500 |
 | 38 | restart the worker while the ingest mock is down and usage is waiting | the waiting usage is gone after the restart (expected: the store is in memory); calls after the restart are metered |
 | 39 | two workers behind one load balancer, as 30 | each worker batches its own calls; every `idempotencyKey` still arrives exactly once |
+
+## LLM token usage headers (3.5.0)
+
+The upstream answers with `x-aforo-*-tokens` response headers (see README, "LLM token usage").
+
+| # | Setup | Expect |
+|---|---|---|
+| 40 | `KEY`, upstream answers `x-aforo-input-tokens: 176`, `x-aforo-output-tokens: 172`, `x-aforo-cache-read-tokens: 1024`, `x-aforo-model: o4-mini-2025-04-16`, `x-aforo-model-provider: openai` | one ingest request with 4 events: the call, then `INPUT` 176, `OUTPUT` 172, `CACHE_READ` 1024 in that order, each with `tokenType`, `model`, `provider`, `metadata.unit: tokens` and `idempotencyKey` `{request id}:tokens:{TYPE}`; the response attributes carry the upstream's headers whatever their case |
+| 41 | as 40 with `x-aforo-input-tokens: 12.5` | no `INPUT` event; WARN `events skipped: unusable x-aforo-input-tokens response header (not a non-negative integer)` |
+| 42 | `KEY` sends `x-aforo-input-tokens: 999` as a **request** header, upstream sends none | only the call's event |
+| 43 | AI_AGENT product, upstream sends `X-Aforo-Agent-Id`, `X-Aforo-Session-Id` and `x-aforo-output-tokens: 8` | the `OUTPUT` event has the call's `agentId`, `sessionId` and `traceId`; Aforo stores it (no "requires agentId" refusal) |
+| 44 | `token-metrics: {"INPUT":"Test Input Tokens"}` (a metric the tenant has) | the `INPUT` event bills `Test Input Tokens`; the other types keep their defaults |
+
