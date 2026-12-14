@@ -863,7 +863,7 @@ end
 
 local AforoMeteringHandler = {
     PRIORITY = 5,    -- Run after most other plugins
-    VERSION  = "2.8.5",
+    VERSION  = "2.8.6",
 }
 
 -- The event buffer and its delivery to the ingestor live in event-buffer.lua.
@@ -2284,6 +2284,116 @@ local function preflight_metrics(conf, product_type, consumer)
 end
 
 -- ────────────────────────────────────────────────────────────
+-- An API key works only on the products it was bought for (2.8.6, 2026-12-10)
+-- ────────────────────────────────────────────────────────────
+--
+-- Aforo makes one Kong consumer per customer, holding all of that customer's
+-- key-auth credentials, with one ACL group per product bought, and Deploy
+-- puts key-auth + acl (allow aforo-product-{productId}) on the product's
+-- service. So any key of the customer passed the acl on every product the
+-- customer had bought: a key bought for product A worked on product B.
+-- MuleSoft and Apigee check the key itself.
+--
+-- Deploy has always tagged this plugin instance aforo-product-{productId},
+-- and organization-service now tags every key-auth credential it pushes
+-- aforo-product-{productId} for each product the key grants. A credential
+-- with such tags, on an instance with such tags, is refused 403 when the two
+-- share none: before the pre-flight quota check, and not billed. Everything
+-- else is as before: an untagged credential (pushed before, or by hand) keeps
+-- the per-customer acl check, and an untagged instance, a caller with no Kong
+-- credential (JWT) or tags that cannot be read change nothing. There is no
+-- schema field for it: a field a data plane does not know makes it refuse
+-- the whole configuration.
+--
+-- conf does not carry the instance's tags. They are read from the plugin
+-- entity (kong.plugin.get_id() and kong.db.plugins:select, in the PDK since
+-- Kong 3.0; checked in the 3.4 and 3.16 sources) and kept in kong.core_cache
+-- under the plugin's entity cache key, conf.__key__. Kong invalidates that
+-- key when the plugin changes (Admin API, and the crud events of incremental
+-- sync) and purges the cache on every DB-less or hybrid reconfigure, so new
+-- tags apply with the new configuration; OWN_TAGS_TTL is only a backstop.
+-- Only a credential that carries product tags costs a lookup.
+local PRODUCT_TAG_PREFIX = "aforo-product-"
+local KEY_NOT_FOR_PRODUCT = "This API key does not grant access to this API"  -- as MuleSoft
+local OWN_TAGS_TTL = 300    -- seconds
+-- After a failed read a worker lets keys through (fail open) this long
+-- before it reads again, so a database outage is not one query per request.
+local OWN_TAGS_RETRY = 10   -- seconds
+local own_tags_retry_at = {}  -- per worker: cache key -> ngx.now() to read again at
+
+-- The aforo-product-* tags of an entity's tags, as a set; nil when none.
+local function product_tags(tags)
+    if type(tags) ~= "table" then return nil end
+    local set
+    for _, tag in ipairs(tags) do
+        if type(tag) == "string" and tag:sub(1, #PRODUCT_TAG_PREFIX) == PRODUCT_TAG_PREFIX then
+            set = set or {}
+            set[tag] = true
+        end
+    end
+    return set
+end
+
+-- kong.core_cache loader. A plugin that is not found (deleted meanwhile)
+-- has no tags.
+local function load_own_tags(plugin_id)
+    local row, err = kong.db.plugins:select({ id = plugin_id })
+    if err then return nil, tostring(err) end
+    return { products = product_tags(row and row.tags) or {} }
+end
+
+-- This plugin instance's aforo-product-* tags as a set (empty when it has
+-- none), or nil and why they could not be read.
+local function own_product_tags(conf)
+    local plugin_id
+    local get_id = kong.plugin and kong.plugin.get_id
+    if type(get_id) == "function" then plugin_id = get_id() end
+    if type(plugin_id) ~= "string" or plugin_id == "" then plugin_id = conf.__plugin_id end
+    if type(plugin_id) ~= "string" or plugin_id == "" then
+        return nil, "Kong did not give this plugin's id"
+    end
+    local cache = kong.core_cache or kong.cache
+    if not (cache and kong.db and kong.db.plugins) then
+        return nil, "no kong.core_cache or kong.db"
+    end
+    local key = type(conf.__key__) == "string" and conf.__key__ or ("aforo-metering:own-tags:" .. plugin_id)
+    local retry_at = own_tags_retry_at[key]
+    if retry_at and ngx.now() < retry_at then
+        return nil, "the last read failed; reading again within " .. OWN_TAGS_RETRY .. "s"
+    end
+    local entry, err = cache:get(key, { ttl = OWN_TAGS_TTL }, load_own_tags, plugin_id)
+    if type(entry) ~= "table" or type(entry.products) ~= "table" then
+        own_tags_retry_at[key] = ngx.now() + OWN_TAGS_RETRY
+        return nil, err or "unexpected cache entry"
+    end
+    own_tags_retry_at[key] = nil
+    return entry.products
+end
+
+-- true when the request's credential was bought for other products than
+-- this instance's (see above).
+local function key_not_for_this_product(conf)
+    local get_credential = kong.client and kong.client.get_credential
+    if type(get_credential) ~= "function" then return false end
+    local credential = get_credential()
+    local key_products = type(credential) == "table" and product_tags(credential.tags)
+    if not key_products then return false end
+
+    local mine, err = own_product_tags(conf)
+    if not mine then
+        warn_throttled("own_tags", 300, "[aforo-metering] Could not read this plugin's tags (", tostring(err),
+            "), so API keys are not checked per product: any key of a customer works on every ",
+            "product the customer bought. Repeats suppressed for 300s.")
+        return false
+    end
+    if next(mine) == nil then return false end
+    for tag in pairs(key_products) do
+        if mine[tag] then return false end
+    end
+    return true
+end
+
+-- ────────────────────────────────────────────────────────────
 -- Access phase handler (runs before proxying to upstream)
 -- Currently a no-op that stashes trace context for correlation.
 -- Session 5 will add rate-limit enforcement here.
@@ -2292,10 +2402,11 @@ end
 function AforoMeteringHandler:access(conf)
     -- Requests this plugin refuses are not billable usage (2026-10-12 fix).
     -- The flag is raised on entry and lowered only when the access phase
-    -- completes, so every refusal below (401 / 429 / 503) and any error that
-    -- aborts this handler (Kong answers 500) leaves it set, and the log phase
-    -- skips the request. A preflight fail-closed 503 used to be metered: the
-    -- customer was billed for a call the gateway itself turned away.
+    -- completes, so every refusal below (400 / 401 / 403 / 429 / 503) and any
+    -- error that aborts this handler (Kong answers 500) leaves it set, and the
+    -- log phase skips the request. A preflight fail-closed 503 used to be
+    -- metered: the customer was billed for a call the gateway itself turned
+    -- away.
     -- exclude_status_codes still applies on top, to every request.
     kong.ctx.shared.aforo_refused = true
 
@@ -2382,6 +2493,18 @@ function AforoMeteringHandler:access(conf)
         if result.environment then
             kong.service.request.set_header("X-Environment", result.environment)
         end
+    end
+
+    -- A key Aforo tagged for other products than this one is refused 403
+    -- (2.8.6; see key_not_for_this_product): not billed, since aforo_refused
+    -- stays set, and before the pre-flight quota check. pcall: this check
+    -- must never be why a request fails, so an error lets the key through.
+    local key_ok, key_refused = pcall(key_not_for_this_product, conf)
+    if not key_ok then
+        warn_throttled("own_tags", 300, "[aforo-metering] Per-product key check failed (", tostring(key_refused),
+            "); the key was let through. Repeats suppressed for 300s.")
+    elseif key_refused then
+        return kong.response.exit(403, { message = KEY_NOT_FOR_PRODUCT })
     end
 
     -- MCP_SERVER: a POST body that is not JSON-RPC 2.0 is refused with 400 and
@@ -2912,6 +3035,7 @@ AforoMeteringHandler._iso8601_utc = iso8601_utc
 AforoMeteringHandler._gateway_request_id = kong_request_id
 AforoMeteringHandler._jwks_reset = function() jwks_cache = {} end
 AforoMeteringHandler._jwks_cache = function() return jwks_cache end
+AforoMeteringHandler._own_tags_reset = function() own_tags_retry_at = {} end
 AforoMeteringHandler._record_drop = record_drop
 AforoMeteringHandler._detect_grpc_call = detect_grpc_call
 AforoMeteringHandler._grpc_outcome = grpc_outcome

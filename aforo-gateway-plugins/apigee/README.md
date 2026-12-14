@@ -6,7 +6,7 @@ Two Apigee shared flows that meter every call to your API in Aforo, enforce your
 - **`aforo-metering`** on the environment's **PostProxyFlowHook**: builds the call's usage events and sends them to Aforo.
 - **`pubsub-forwarder/`** (optional, for `delivery_mode = pubsub`): a Cloud Run service that reads the events from Pub/Sub and delivers them in batches, so an ingest outage loses nothing.
 
-**Version:** 3.1.4 · Apache-2.0 · [Changelog](CHANGELOG.md) · [User guide](USER_GUIDE.md)
+**Version:** 3.2.0 · Apache-2.0 · [Changelog](CHANGELOG.md) · [User guide](USER_GUIDE.md)
 
 Target: **Apigee X and hybrid** (`apigee.googleapis.com/v1/organizations/{org}`). The bundles use only policies Apigee Edge also has, but they are built and documented for X. Apigee bundles have no version field, so the version lives in [`VERSION`](VERSION).
 
@@ -93,7 +93,8 @@ Organization scope. Apigee X encrypts it, and the flows read every value into `p
 | `exclude_status_codes` | `401,403,429` | statuses never metered; `none` excludes nothing |
 | `include_metadata` | `true` | `false` keeps only `metadata.endpoint_path` |
 | `quantity_source` | `1` | `1`, a fixed number, or `response_size` |
-| `jwt_validation_enabled` | off | `true`: also require an Aforo JWT (`Authorization: Bearer`), checked against `aforo_jwks_uri` and `aforo_jwt_issuer` (both required), issued for `tenant_id`. Claims go upstream as `X-Customer-Id`, `X-Tenant-Id`, `X-Key-Id`, `X-Scopes`, `X-Environment`, and `key_id` goes into `metadata.keyId`. The billed customer stays the app attribute. See [Token revocation](#token-revocation). |
+| `jwt_validation_enabled` | off | `true`: also require an Aforo JWT (`Authorization: Bearer`), checked against `aforo_jwks_uri`, `aforo_jwt_issuer` and `jwt_audience` (all required), issued for `tenant_id`. Claims go upstream as `X-Customer-Id`, `X-Tenant-Id`, `X-Key-Id`, `X-Scopes`, `X-Environment`, and `key_id` goes into `metadata.keyId`. The billed customer stays the app attribute. See [Token revocation](#token-revocation). |
+| `jwt_audience` (3.2.0) | none | required with `jwt_validation_enabled`: the `aud` the JWT must carry, `https://api.aforo.ai` for Aforo's OAuth access tokens (organization-service `AFORO_OAUTH_TOKEN_AUDIENCE`). Exact match; one value. Another `aud`, none, or this key unset: 401, not metered (G326). |
 | `aforo_org_service_url` | none | org-service https base URL reachable from Apigee (for example `https://org.aforo.ai`), for the JWT revocation check. Required when `jwt_validation_enabled` is on and `jti_check_enabled` is not `false`; without it, or with an `http://` URL, every check counts as no answer. |
 | `jti_check_enabled` | `true` | with `jwt_validation_enabled`: check that the JWT is not revoked. `false` switches the check off. |
 | `jti_check_fallback` | `ALLOW` | what no answer from the revocation check means: `ALLOW` lets the call through, `DENY` answers 503 with `Retry-After: 5` |

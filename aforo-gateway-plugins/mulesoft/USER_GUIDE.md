@@ -1,6 +1,6 @@
 # Aforo for MuleSoft — User Guide
 
-**Version:** 3.3.0 · **Updated:** 2026-12-03 · **Audience:** engineers who own an API in Anypoint API Manager and sell it through Aforo.
+**Version:** 3.4.0 · **Updated:** 2026-12-10 · **Audience:** engineers who own an API in Anypoint API Manager and sell it through Aforo.
 
 Normally you do none of this by hand: when you connect your Anypoint org in Aforo and deploy an Aforo product to an API instance, Aforo publishes the policy to your Exchange and applies it with the right configuration. This guide explains what that does, how to do it manually, and how to check it.
 
@@ -9,6 +9,7 @@ Normally you do none of this by hand: when you connect your Anypoint org in Afor
 - Every call must carry the end customer's **Aforo API key** in `x-api-key`. The policy checks it with Aforo, so one key works on every gateway Aforo supports; Anypoint client applications and contracts are not involved.
 - A customer whose hard limit is used up gets **429** before your API is called (when quota is enforced).
 - Every call that reaches your API is metered in Aforo, for API, AGENTIC_API, AI_AGENT and MCP_SERVER products. See the [README](README.md#product-types) for the rules per type.
+- On MCP_SERVER products, a tool call your MCP server answers with `"isError": true` or a JSON-RPC `error` is metered `ERROR`, not `SUCCESS`, when the answer declares its length (see the [README](README.md#product-types)).
 - Your API never sees the `x-api-key` header.
 
 ## 2. Requirements
@@ -53,8 +54,8 @@ Values are rendered into the policy as text. A value must not contain `${` (Mule
 
 ## 4. Install by hand
 
-1. **Build** the jar ([README → Build](README.md#build)), or take `aforo-metering-3.3.0-mule-policy.jar` from the release.
-2. **Publish** it to your Exchange as a policy: groupId = your Anypoint organization id, assetId `aforo-metering`, version `3.3.0`, with `aforo-metering.yaml` as the `policy-definition`. Either `./mvnw deploy -Danypoint.org.id=<org id>` from `aforo-metering/`, or Exchange → Publish new asset → Policy, uploading both files.
+1. **Build** the jar ([README → Build](README.md#build)), or take `aforo-metering-3.4.0-mule-policy.jar` from the release.
+2. **Publish** it to your Exchange as a policy: groupId = your Anypoint organization id, assetId `aforo-metering`, version `3.4.0`, with `aforo-metering.yaml` as the `policy-definition`. Either `./mvnw deploy -Danypoint.org.id=<org id>` from `aforo-metering/`, or Exchange → Publish new asset → Policy, uploading both files.
 3. **Apply** it in API Manager → your API instance → Policies → Add policy → *Aforo Usage Metering*, filling in the properties above. Put it **first** in the policy order (it is the API's authentication). If browsers call the API, apply MuleSoft's CORS policy before it.
 4. **Map** the product in Aforo (Aforo's deploy records the API instance id against the product).
 
@@ -95,6 +96,12 @@ Publish 3.1.0 as a new version of the asset and update the policy on each API in
 - Events the ingestor marks `"retryable": true` are re-sent; `"retryable": false` events are dropped even if their message says "could not be stored".
 - The log line for lost usage is now `USAGE NOT DELIVERED (<reason>)`.
 
+**From 3.3.0 to 3.4.0:** publish and apply 3.4.0; properties are unchanged and no new property is needed. What changes:
+
+- **A failed MCP tool is metered `ERROR`.** On `MCP_SERVER`, the policy reads your MCP server's answer to a `tools/call` that has an `id`. A JSON-RPC `error` makes the call `ERROR` (`TIMEOUT` for code `-32001`), a `result` with `"isError": true` makes it `ERROR`, any other `result` `SUCCESS`. Before, every tool call answered 200 was `SUCCESS`, so a buyer paid for tools that failed. In a batch each call is matched to its answer by `id`. JSON and `text/event-stream` answers are read.
+- The answer is read only when it is 2xx, not compressed and declares its length (`Content-Length`) of at most 1 MiB; it is never changed. A chunked answer (a streamed SSE answer usually is) keeps the HTTP status outcome and still streams. If your MCP server can send `Content-Length` on tool answers, failed tools are detected; otherwise nothing changes for you.
+- Non-MCP products, notifications and other MCP methods are unchanged.
+
 **From 3.2.0 to 3.3.0:** publish and apply 3.3.0; properties are unchanged. What changes:
 
 - **Each agent bills as itself.** On `AI_AGENT` and `MCP_SERVER`, a call made with an agent credential is billed to that agent (the `agentId` Aforo's introspection now returns), so a customer's agents are counted separately and their team budgets apply. Before, every call of an `AI_AGENT` product went under `agent-id` or the product id, and every MCP tool call under the customer, unless your API sent `X-Aforo-Agent-Id` (which still wins). Calls made with an `sk_live_` key bill as before.
@@ -125,6 +132,7 @@ All log lines start with `[aforo-metering]`.
 | `introspection failed (…): answering 503` | Aforo unreachable and no usable cached answer |
 | `quota check unavailable (…): failing OPEN` | quota not enforced while the check fails |
 | `MCP request refused with 400 (JSON-RPC Parse error \| Invalid Request): …` | an MCP client sent a body that is not well-formed JSON-RPC 2.0; it got 400 and your API was not called. Fix the client |
+| `could not read the MCP tool answer, so the HTTP status decides the outcome of its tool calls: …` | the runtime could not read your MCP server's answer for the tool calls' outcome; they are metered by HTTP status, as before 3.4.0, and the client's response is not affected. At DEBUG, `MCP tool answer not read (<reason>)` says why an answer was skipped (compressed, chunked, no `Content-Length`, over 1 MiB) |
 | `could not remove the x-api-key header before the upstream` | the runtime refused the request rewrite; the call still went through, with the header |
 | `USAGE EVENT REFUSED (permanent, not retried): <metric> <key>: <reason>` | the ingestor rejected an event (unknown metric, unknown customer, missing field) |
 | `USAGE NOT DELIVERED (<reason>): N event(s) put back for a later call's delivery` | the ingestor did not take those events in 3 attempts (or the delivery failed). Nothing is lost yet: the next call's delivery sends them again, with the same keys |
@@ -136,4 +144,4 @@ All log lines start with `[aforo-metering]`.
 | `events skipped: unusable X-Aforo-… response header` | your API sent a header Aforo cannot use (too long, control characters) |
 | `metric-mappings rule … skipped` | the rule has no `metricName` or uses an unsupported Lua pattern |
 
-Repeating warnings (introspection, quota, pending store full, usage that may have expired) are logged at most once a minute.
+Repeating warnings (introspection, quota, pending store full, usage that may have expired, an MCP tool answer that could not be read) are logged at most once a minute.

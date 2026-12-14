@@ -3,9 +3,13 @@
   Optional Aforo JWT (KVM jwt_validation_enabled = "true"), checked in
   addition to the API key. Reads the token from Authorization: Bearer (the
   VerifyJWT default) and checks the RS256 signature against the JWKS at KVM
-  aforo_jwks_uri, the issuer against KVM aforo_jwt_issuer, and exp / nbf.
-  Any failure is Apigee's 401 (steps.jwt.*). Both KVM keys are required when
-  this is on; with either missing every call is refused (fails closed).
+  aforo_jwks_uri, the issuer against KVM aforo_jwt_issuer, the audience
+  against KVM jwt_audience (3.2.0, G326: Aforo's OAuth access tokens carry
+  https://api.aforo.ai), and exp / nbf. Any failure is Apigee's 401
+  (steps.jwt.*). All three KVM keys are required when this is on; with one
+  missing every call is refused (fails closed). aforo-access.js refuses the
+  call too when jwt_audience is missing or blank, so a check that was skipped
+  can never let a token through.
 
   Fixed in 3.0.0: the policy carried an <OutputClaims> element, which
   VerifyJWT does not have, so no claim was ever copied, and a <URI> child
@@ -20,5 +24,6 @@
         <JWKS uriRef="private.aforo.jwksUri"/>
     </PublicKey>
     <Issuer ref="private.aforo.jwtIssuer"/>
+    <Audience ref="private.aforo.jwtAudience"/>
     <IgnoreUnresolvedVariables>false</IgnoreUnresolvedVariables>
 </VerifyJWT>

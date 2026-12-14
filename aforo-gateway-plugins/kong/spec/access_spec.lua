@@ -1535,11 +1535,14 @@ describe("2.8.0 hardening", function()
             assert.equals(2, #http_requests)
         end)
 
-        it("bounds a cached DENY to 60 seconds, and to 5 without retryAfterMs", function()
+        -- 2.8.6: the cache is capped at 60 s, the Retry-After it answers is not.
+        it("caches a DENY for at most 60 s (5 without retryAfterMs) but answers the real Retry-After", function()
             ngx.shared.aforo_cache = ttl_dict()
             http_responses = { { status = 200, body = '{"decision":"DENY","retryAfterMs":3600000}' },
                                { status = 200, body = '{"decision":"DENY"}' } }
             preflight.check(conf(PF), "cust-1", "api_calls")
+            assert.equals("3600", K.response._exit.headers["Retry-After"])
+            assert.equals(3600, K.response._exit.body.retryAfter)
             preflight.check(conf(PF), "cust-2", "api_calls")
             assert.equals("5", K.response._exit.headers["Retry-After"])
             now = now + 6
@@ -1547,11 +1550,54 @@ describe("2.8.0 hardening", function()
                                { status = 200, body = '{"decision":"ALLOW"}' } }
             preflight.check(conf(PF), "cust-2", "api_calls")
             assert.equals(3, #http_requests)          -- cust-2's DENY expired
+            K.response._exit = nil
             preflight.check(conf(PF), "cust-1", "api_calls")
             assert.equals(3, #http_requests)          -- cust-1's still cached
+            assert.equals("3594", K.response._exit.headers["Retry-After"])   -- the real time left
+            assert.equals(3594, K.response._exit.body.retryAfter)
             now = now + 55
             preflight.check(conf(PF), "cust-1", "api_calls")
-            assert.equals(4, #http_requests)          -- capped at 60 s
+            assert.equals(4, #http_requests)          -- the cache is still capped at 60 s
+        end)
+
+        it("a monthly hard limit answers the days left, from the ingestor and from the cache (2.8.6)", function()
+            ngx.shared.aforo_cache = ttl_dict()
+            -- 22 days to the end of the month, as the ingestor counts it, to the millisecond.
+            http_responses = { { status = 200, body = '{"decision":"DENY","reason":"Monthly quota exceeded",'
+                .. '"retryAfterMs":' .. (22 * 86400 * 1000 - 250) .. ',"headers":{"Retry-After":"1900799"}}' } }
+            assert.is_true(preflight.check(conf(PF), "cust-1", "api_calls"))
+            assert.equals("1900800", K.response._exit.headers["Retry-After"])
+            assert.equals(1900800, K.response._exit.body.retryAfter)
+
+            -- Half a minute later, from the cache: the reset moment did not move.
+            K.response._exit = nil
+            now = now + 30.5
+            assert.is_true(preflight.check(conf(PF), "cust-1", "api_calls"))
+            assert.equals(1, #http_requests)
+            assert.equals("1900770", K.response._exit.headers["Retry-After"])
+            assert.equals(1900770, K.response._exit.body.retryAfter)
+            assert.equals("Monthly quota exceeded", K.response._exit.body.message)
+
+            -- Past 60 s the ingestor is asked again, so a top-up or a new plan applies.
+            now = now + 30
+            http_responses = { { status = 200, body = '{"decision":"ALLOW"}' } }
+            assert.is_false(preflight.check(conf(PF), "cust-1", "api_calls"))
+            assert.equals(2, #http_requests)
+        end)
+
+        it("caps an absurd retryAfterMs at a year, and reads a DENY an older version cached", function()
+            ngx.shared.aforo_cache = ttl_dict()
+            http_responses = { { status = 200, body = '{"decision":"DENY","retryAfterMs":1e300}' } }
+            preflight.check(conf(PF), "cust-1", "api_calls")
+            assert.equals("31622400", K.response._exit.headers["Retry-After"])
+
+            -- 2.8.5 wrote until_at only; a reload keeps the dict.
+            ngx.shared.aforo_cache:set("aforo:preflight:tenant-B:cust-2:api_calls:1",
+                'DENY:{"until_at":' .. string.format("%.1f", now + 20) .. ',"reason":"Wallet empty"}', 20)
+            K.response._exit = nil
+            assert.is_true(preflight.check(conf(PF), "cust-2", "api_calls"))
+            assert.equals(1, #http_requests)
+            assert.equals("20", K.response._exit.headers["Retry-After"])
         end)
 
         it("sends the quantity the request will be billed", function()
@@ -1562,6 +1608,70 @@ describe("2.8.0 hardening", function()
             assert.equals(25, body.estimatedQuantity)
             preflight.check(conf(PF), "cust-2", "api_calls")
             assert.equals(1, cjson.decode(http_requests[2].params.body).estimatedQuantity)
+        end)
+
+        -- #21 (2.8.6): an answer serves at most the calls the ingestor held.
+        it("asks for a batch of 10 and serves an answer at most heldCalls times", function()
+            ngx.shared.aforo_cache = ttl_dict()
+            http_responses = { { status = 200, body = '{"decision":"ALLOW","heldCalls":3}' },
+                               { status = 200, body = '{"decision":"ALLOW","heldCalls":3}' } }
+            for _ = 1, 3 do assert.is_false(preflight.check(conf(PF), "cust-1", "api_calls")) end
+            assert.equals(1, #http_requests, "3 held calls: one check for 3 calls")
+            assert.equals(10, cjson.decode(http_requests[1].params.body).batch)
+            assert.is_false(preflight.check(conf(PF), "cust-1", "api_calls"))
+            assert.equals(2, #http_requests, "the 4th call reused the ALLOW past what was held")
+        end)
+
+        it("does not reuse an answer that held 1 call or none", function()
+            ngx.shared.aforo_cache = ttl_dict()
+            http_responses = { { status = 200, body = '{"decision":"ALLOW","heldCalls":1}' },
+                               { status = 200, body = '{"decision":"ALLOW","heldCalls":1}' },
+                               { status = 200, body = '{"decision":"WARN","heldCalls":0}' },
+                               { status = 200, body = '{"decision":"WARN","heldCalls":0}' } }
+            preflight.check(conf(PF), "cust-1", "api_calls")
+            preflight.check(conf(PF), "cust-1", "api_calls")
+            preflight.check(conf(PF), "cust-2", "api_calls")
+            preflight.check(conf(PF), "cust-2", "api_calls")
+            assert.equals(4, #http_requests)
+        end)
+
+        it("a cached held WARN still marks the response, and unspent calls expire after 30 s", function()
+            ngx.shared.aforo_cache = ttl_dict()
+            http_responses = { { status = 200, body = '{"decision":"WARN","heldCalls":5}' },
+                               { status = 200, body = '{"decision":"ALLOW","heldCalls":5}' } }
+            preflight.check(conf(PF), "cust-1", "api_calls")
+            local set, orig = {}, K.response.set_header
+            K.response.set_header = function(n, v) set[n] = v end
+            assert.is_false(preflight.check(conf(PF), "cust-1", "api_calls"))
+            K.response.set_header = orig
+            assert.equals(1, #http_requests)
+            assert.equals("approaching-limit", set["X-RateLimit-Warning"])
+            now = now + 10
+            preflight.check(conf(PF), "cust-1", "api_calls")
+            assert.equals(1, #http_requests, "held calls kept past preflight_quota_cache_ttl_ms")
+            now = now + 21
+            preflight.check(conf(PF), "cust-1", "api_calls")
+            assert.equals(2, #http_requests, "unspent held calls served after 30 s")
+        end)
+
+        it("without heldCalls (an older ingestor) caches by time as before", function()
+            ngx.shared.aforo_cache = ttl_dict()
+            http_responses = { { status = 200, body = '{"decision":"ALLOW"}' } }
+            for _ = 1, 20 do preflight.check(conf(PF), "cust-1", "api_calls") end
+            assert.equals(1, #http_requests)
+        end)
+
+        it("preflight_quota_batch 1 sends no batch, and a DENY ignores heldCalls", function()
+            ngx.shared.aforo_cache = ttl_dict()
+            http_responses = { { status = 200, body = '{"decision":"ALLOW"}' },
+                               { status = 200, body = '{"decision":"DENY","retryAfterMs":3000,"heldCalls":5}' } }
+            local c = conf(PF)
+            c.preflight_quota_batch = 1
+            preflight.check(c, "cust-1", "api_calls")
+            assert.is_nil(cjson.decode(http_requests[1].params.body).batch)
+            assert.is_true(preflight.check(conf(PF), "cust-2", "api_calls"))
+            assert.is_true(preflight.check(conf(PF), "cust-2", "api_calls"))
+            assert.equals(2, #http_requests, "the DENY is cached by time")
         end)
 
         it("the access phase sends a fixed quantity_source as estimatedQuantity", function()
@@ -2260,7 +2370,7 @@ describe("2.8.0 hardening", function()
     -- ── G335: compound-metering is not packaged ────────────────────
     describe("package contents (G335)", function()
         it("ships only modules the plugin loads, and every listed file exists", function()
-            local f = assert(io.open("kong-plugin-aforo-metering-2.8.5-1.rockspec", "rb"))
+            local f = assert(io.open("kong-plugin-aforo-metering-2.8.6-1.rockspec", "rb"))
             local src = f:read("*all")
             f:close()
             assert.is_nil(src:find("compound%-metering%.lua"), "compound-metering is still packaged")
@@ -2271,5 +2381,198 @@ describe("2.8.0 hardening", function()
             end
             assert.is_nil(io.open("compound-metering.lua", "rb"))
         end)
+    end)
+end)
+
+-- ── 2.8.6: an API key works only on the products it was bought for ──
+-- Aforo tags each key-auth credential aforo-product-{id} per product the key
+-- grants, and this plugin instance aforo-product-{id} of its product. The
+-- instance's tags come from kong.db.plugins:select, cached in
+-- kong.core_cache under its entity cache key (conf.__key__).
+describe("per-product API keys (2.8.6)", function()
+    local PLUGIN_ID = "5e0c7a1d-0000-4000-8000-0000000000b1"
+    -- The plugin's entity cache key, as Kong's plugins iterator sets conf.__key__.
+    local ENTITY_KEY = "plugins:aforo-metering::svc-b-id:::ws-1"
+    local PRODUCT = { preflight_quota_enabled = true, preflight_quota_url = "http://ingest/api/v1/quota/check",
+                      __plugin_id = PLUGIN_ID, __key__ = ENTITY_KEY }
+    local NOT_FOR_PRODUCT = { message = "This API key does not grant access to this API" }
+    local plugin_tags, select_ids, select_err, cache, cache_gets
+
+    local function product_conf(extra)
+        local c = conf(PRODUCT)
+        -- Emptied so a 403 would be billed if the plugin did not know it refused it.
+        c.exclude_status_codes = {}
+        for k, v in pairs(extra or {}) do c[k] = v end
+        return c
+    end
+    local function buffered()
+        return ngx.shared.aforo_buffer:llen(handler._buffer_key(conf()))
+    end
+    -- One request through the access and log phases with a key-auth
+    -- credential carrying these tags (no credential when nil).
+    local function call(credential_tags, extra)
+        K.response._exit, K.response._status = nil, 200
+        K.ctx.shared = {}
+        K.client._consumer = { id = "c-1", custom_id = "cust-1", username = "acme", tags = { "aforo-managed" } }
+        K.client._credential = credential_tags
+            and { id = "cred-1", key = "test-key-not-real", tags = credential_tags } or nil
+        local c = product_conf(extra)
+        handler:access(c)
+        handler:log(c)
+        return K.response._exit
+    end
+    local function tag_warnings()
+        local n = 0
+        for _, w in ipairs(warnings) do
+            if w:find("this plugin's tags", 1, true) or w:find("Per-product key check", 1, true) then n = n + 1 end
+        end
+        return n
+    end
+
+    before_each(function()
+        reset()
+        handler._own_tags_reset()
+        plugin_tags = { "aforo-managed", "aforo-product-B" }
+        select_ids, select_err = {}, nil
+        cache, cache_gets = {}, {}
+        K.plugin = { get_id = function() return PLUGIN_ID end }
+        K.db = { plugins = { select = function(_, pk)
+            table.insert(select_ids, pk.id)
+            if select_err then return nil, select_err end
+            return { id = pk.id, name = "aforo-metering", tags = plugin_tags }
+        end } }
+        -- kong.core_cache (mlcache): a hit returns what was stored; a loader
+        -- error is returned and not stored.
+        K.core_cache = {
+            get = function(_, key, opts, cb, ...)
+                table.insert(cache_gets, { key = key, opts = opts })
+                if cache[key] ~= nil then return cache[key] end
+                local v, err = cb(...)
+                if v == nil then return nil, err end
+                cache[key] = v
+                return v
+            end,
+            invalidate = function(_, key) cache[key] = nil end,
+        }
+        http_responses = { { status = 200, body = '{"decision":"ALLOW"}' } }
+    end)
+    after_each(function()
+        K.plugin, K.db, K.core_cache = nil, nil, nil
+    end)
+
+    it("lets a key through on a product it was bought for, quota checked and billed", function()
+        assert.is_nil(call({ "aforo-managed", "aforo-product-A", "aforo-product-B" }))
+        assert.equals(1, #http_requests, "the pre-flight quota check was not asked")
+        assert.equals(1, buffered())
+        assert.same({ PLUGIN_ID }, select_ids)
+        assert.equals(ENTITY_KEY, cache_gets[1].key)
+        assert.equals(300, cache_gets[1].opts.ttl)
+    end)
+
+    it("refuses a key bought for another product: 403, not billed, no quota check", function()
+        local exit = call({ "aforo-managed", "aforo-product-A" })
+        assert.equals(403, exit.status)
+        assert.same(NOT_FOR_PRODUCT, exit.body)
+        assert.equals(0, #http_requests, "a refused key reached the pre-flight quota check")
+        assert.equals(0, buffered(), "the refused request was billed")
+        assert.is_true(K.ctx.shared.aforo_refused)
+
+        -- Before the malformed-MCP-body 400 as well.
+        local gm, grb = K.request.get_method, K.request.get_raw_body
+        K.request.get_method = function() return "POST" end
+        K.request.get_raw_body = function() return "not json" end
+        exit = call({ "aforo-product-A" }, { product_type = "MCP_SERVER" })
+        K.request.get_method, K.request.get_raw_body = gm, grb
+        assert.equals(403, exit.status)
+        assert.same(NOT_FOR_PRODUCT, exit.body)
+    end)
+
+    it("lets an untagged key through as before, without reading the plugin's tags", function()
+        assert.is_nil(call({ "aforo-managed" }))
+        http_responses = { { status = 200, body = '{"decision":"ALLOW"}' } }
+        assert.is_nil(call(cjson.null))
+        http_responses = { { status = 200, body = '{"decision":"ALLOW"}' } }
+        K.client._credential = { id = "cred-2", key = "test-key-not-real" }   -- no tags field
+        K.ctx.shared = {}
+        handler:access(product_conf())
+        assert.is_nil(K.response._exit)
+        assert.equals(0, #select_ids)
+        assert.equals(0, #cache_gets)
+    end)
+
+    it("lets every key through on a plugin without product tags", function()
+        plugin_tags = { "aforo-managed" }
+        assert.is_nil(call({ "aforo-product-A" }))
+        cache = {}
+        plugin_tags = cjson.null
+        http_responses = { { status = 200, body = '{"decision":"ALLOW"}' } }
+        assert.is_nil(call({ "aforo-product-A" }))
+        assert.equals(2, #select_ids)
+        assert.equals(0, tag_warnings())
+    end)
+
+    it("does not check a caller without a Kong credential (JWT)", function()
+        K.request._h["Authorization"] = "Bearer " .. jwt(aforo_claims())
+        local c = product_conf({ jwt_validation_enabled = true, jwt_public_key = "PEM" })
+        K.client._credential = nil
+        handler:access(c)
+        assert.is_nil(K.response._exit)
+        assert.equals("cust-A1", K.ctx.shared.aforo_jwt_claims.customer_id)
+        assert.equals(0, #select_ids)
+    end)
+
+    it("lets the key through when the tags cannot be read, logs once, and reads again after 10 s", function()
+        local now = 1800000000.5
+        ngx.now = function() return now end
+        select_err = "connection refused"
+        assert.is_nil(call({ "aforo-product-A" }))
+        http_responses = { { status = 200, body = '{"decision":"ALLOW"}' } }
+        assert.is_nil(call({ "aforo-product-A" }))
+        assert.equals(1, #select_ids, "a failed read was retried on the next request")
+        assert.equals(1, tag_warnings())
+
+        now = now + 11
+        select_err = nil
+        local exit = call({ "aforo-product-A" })
+        assert.equals(2, #select_ids)
+        assert.equals(403, exit.status)
+    end)
+
+    it("never fails the request: a lookup that raises, no plugin id, no cache", function()
+        K.db.plugins.select = function() error("lmdb exploded") end
+        assert.is_nil(call({ "aforo-product-A" }))
+        assert.equals(1, tag_warnings())
+
+        handler._own_tags_reset()
+        K.core_cache.get = function() error("boom") end
+        http_responses = { { status = 200, body = '{"decision":"ALLOW"}' } }
+        assert.is_nil(call({ "aforo-product-A" }))
+
+        K.plugin, K.core_cache = nil, nil
+        http_responses = { { status = 200, body = '{"decision":"ALLOW"}' } }
+        assert.is_nil(call({ "aforo-product-A" }, { __plugin_id = false }))
+        http_responses = { { status = 200, body = '{"decision":"ALLOW"}' } }
+        assert.is_nil(call({ "aforo-product-A" }))
+        assert.equals(0, #select_ids)
+        assert.equals(1, tag_warnings(), "not throttled")
+    end)
+
+    it("takes the plugin id from conf when the PDK has no kong.plugin.get_id", function()
+        K.plugin = nil
+        local exit = call({ "aforo-product-A" })
+        assert.equals(403, exit.status)
+        assert.same({ PLUGIN_ID }, select_ids)
+    end)
+
+    it("caches the tags under the plugin's entity cache key, which Kong invalidates on a change", function()
+        assert.equals(403, call({ "aforo-product-A" }).status)
+        assert.equals(403, call({ "aforo-product-A" }).status)
+        assert.equals(1, #select_ids, "the plugin's tags were read again while cached")
+
+        -- The operator adds product A to this instance: Kong invalidates its cache key.
+        plugin_tags = { "aforo-managed", "aforo-product-A", "aforo-product-B" }
+        K.core_cache:invalidate(ENTITY_KEY)
+        assert.is_nil(call({ "aforo-product-A" }))
+        assert.equals(2, #select_ids)
     end)
 end)

@@ -333,6 +333,15 @@ curl -X POST http://localhost:8001/services/my-service/plugins --data "name=key-
 
 `customerId` is the consumer's `custom_id` (`cust_acme`), else `username`, else `id`.
 
+**One key, its products (2.8.6).** A customer's keys all belong to one consumer, so `acl` lets any of them onto every product the customer bought. When Aforo pushes a key it tags the credential `aforo-product-{productId}` for each product the key grants, and Deploy tags the aforo-metering plugin of each product's service `aforo-product-{productId}`. A tagged key on a product it does not grant is refused **403** `{"message":"This API key does not grant access to this API"}`, not billed. To scope a key you add by hand, tag it the same way:
+
+```bash
+curl -X POST http://localhost:8001/consumers/acme-corp/key-auth \
+  --data "key=acme-key-for-payments" --data "tags[]=aforo-product-42"
+```
+
+A key without `aforo-product-` tags, or a plugin without them, is not checked per product.
+
 > ⚠ If neither a JWT claim nor a Kong consumer resolves, the request has no customer and is not metered: the plugin skips it and logs `no customer identity resolved`. Bind a consumer (or enable JWT validation) before relying on the data.
 
 ### B. Kong's `jwt` plugin verifies the token (`customer_id_jwt_claim`)
@@ -472,6 +481,8 @@ See the full option table in [README.md](README.md#configuration). The three you
 | Rate limits not enforced, `[aforo-ratelimit]` error log shows `MOVED` | `rate_limit_redis_host` is one node of a multi-shard classic Redis Cluster; keys on other shards answer `MOVED`, the plugin does not follow redirects, and the check fails open | Point `rate_limit_redis_host` at ElastiCache Serverless, a cluster proxy that routes per command, or a single-shard Redis. |
 | Margin guard never refuses; log shows `Check failed: timeout` or `Pricing check failed N times in a row` | Pricing does not answer within `margin_guard_timeout_ms` (300 ms), and after 5 failures the breaker stops calling it for 10 s | Check `margin_guard_url` reachability; raise `margin_guard_timeout_ms` for a distant pricing host. The breaker settings are `margin_guard_breaker_threshold` / `margin_guard_breaker_cooldown_s`. |
 | Some customers get 503 `Quota check unavailable`, others pass; log says `Prepaid customers are refused with 503` | The pre-flight quota check cannot answer (timeout, error, non-200 or its breaker is open), and those customers were last reported prepaid by the ingestor (2.8.3) | Restore Kong's access to `preflight_quota_url` (check the key with `preflight_quota_api_key`, and the timeout). To let prepaid customers through during the outage instead, set `preflight_quota_prepaid_fail_closed: false`. |
+| 403 `This API key does not grant access to this API` (2.8.6) | The key is tagged `aforo-product-…` for other products than the one this plugin's tags name | Use a key bought for this product. If the key should work here, have Aforo push it again with this product (or add the tag `aforo-product-{productId}` to the credential). Compare `GET /consumers/{consumer}/key-auth` with `GET /plugins/{id}`. |
+| A 429 says `Retry-After` in days (2.8.6) | A hard limit for a day, week, month or year is used up; `Retry-After` is the time until it resets. Before 2.8.6 it was capped at 60 | Raise the limit or top up the wallet in Aforo: within a minute the next call is checked again, whatever `Retry-After` said. |
 | Events buffer but never flush | `flush_count` not reached and `flush_interval_ms` not yet elapsed | Wait for the interval, lower `flush_count` to 1 for testing, or send more traffic. |
 | Flush logs `status=401` | Wrong `api_key` or `tenant_id` | Re-check the Aforo API key and tenant; both are sent on the flush (`X-API-Key` + `X-Tenant-Id`). |
 | Events land in Aforo with empty/missing customer | No Kong consumer bound and no JWT claim | Add an auth plugin (key-auth/JWT) with a consumer, or enable `jwt_validation_enabled`. |

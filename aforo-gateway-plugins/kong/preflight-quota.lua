@@ -38,15 +38,31 @@
 -- per quota-check URL and tenant. A threshold of 0 turns the breaker off.
 --
 -- DENY is cached (2.8.0, G333) until the ingestor's retryAfterMs, at most
--- 60 s (5 s when the answer gives none), and answered 429 with the remaining
--- Retry-After from the cache. Before, every request of a refused customer
--- asked the ingestor again.
+-- 60 s (5 s when the answer gives none), and answered 429 from the cache.
+-- Before, every request of a refused customer asked the ingestor again.
+-- Retry-After is the real time until the limit resets (2.8.6), not the cache
+-- lifetime: a monthly hard limit used to answer "Retry-After: 60" counting
+-- down to 0 over and over, though nothing would change for weeks. The cache
+-- entry keeps the reset moment apart from its own expiry, so a cached answer
+-- gives the real time left too; the 60 s cap stays on the cache, so a plan
+-- change or a top-up still takes effect within a minute.
 --
 -- The request names the quantity the call will be billed (estimatedQuantity,
 -- 2.8.0): a fixed quantity_source, else 1. A quantity the upstream reports
 -- in its response (X-Aforo-Quantity, response_size) is not known yet, so such
 -- a call is checked as 1 and can take the customer past the quota by the rest
 -- of its quantity (a known limitation; see README).
+--
+-- Held calls (2.8.6, #21). The check asks for a batch of
+-- preflight_quota_batch calls (default 10, 1 = off). An ingestor that holds
+-- them under a HARD_LIMIT count answers heldCalls; the answer is then served
+-- at most heldCalls times (this call plus heldCalls - 1 cached uses, counted
+-- in aforo_cache with an atomic incr, so all workers share the count) within
+-- HELD_TTL seconds, never by time alone. Before, one ALLOW was reused for
+-- preflight_quota_cache_ttl_ms by every worker, while it had held 1 call: under
+-- load more calls went through than the limit (AWS load test, 2026-12-09).
+-- An answer without heldCalls (an older ingestor, a rule that is not a count)
+-- is cached for preflight_quota_cache_ttl_ms as before.
 --
 -- Configuration (schema.lua):
 --   preflight_quota_enabled            boolean (default false)
@@ -59,6 +75,7 @@
 --   preflight_quota_prepaid_fail_closed boolean (default true; 2.8.3)
 --   preflight_quota_breaker_threshold  integer (default 5; 0 disables the breaker)
 --   preflight_quota_breaker_cooldown_s integer (default 10)
+--   preflight_quota_batch              integer (default 10; 1 disables batches; 2.8.6)
 
 local http = require("resty.http")
 local cjson = require("cjson.safe")
@@ -80,9 +97,19 @@ local QUOTA_CHECK_PATH = "/api/v1/quota/check"
 local DEFAULT_TIMEOUT_MS = 300
 
 local DENY_DEFAULT_SECONDS = 5
+-- How long a DENY is cached at most, whatever its Retry-After.
 local DENY_MAX_SECONDS = 60
+-- The longest Retry-After sent (2.8.6). The ingestor's longest window is a
+-- year; a larger or infinite retryAfterMs is not a wait, and Lua would write
+-- a huge number in exponent form, which is no valid header.
+local RETRY_AFTER_MAX_SECONDS = 366 * 24 * 3600
 local DEFAULT_BREAKER_THRESHOLD = 5
 local DEFAULT_BREAKER_COOLDOWN = 10
+local DEFAULT_BATCH = 10
+local MAX_BATCH = 100
+-- Unspent held calls are dropped after this long: inside the ingestor's 120 s
+-- hold, so every call served from them was really held.
+local HELD_TTL = 30
 
 -- Same shape as handler.lua's throttle: a check that runs on every request
 -- would otherwise log on every request while the ingestor is unreachable.
@@ -222,6 +249,23 @@ local function estimated_quantity(quantity)
     return 1
 end
 
+-- The batch to ask for: preflight_quota_batch as a whole number in 1..100.
+local function batch_size(conf)
+    local b = tonumber(conf.preflight_quota_batch)
+    if not b or b ~= b then return DEFAULT_BATCH end
+    b = math.floor(b)
+    if b < 1 then return 1 end
+    if b > MAX_BATCH then return MAX_BATCH end
+    return b
+end
+
+-- The answer's heldCalls as a whole number >= 0, or nil when it has none.
+local function held_calls(data)
+    local n = tonumber(data.heldCalls)
+    if not n or n ~= n or n < 0 or n == math.huge then return nil end
+    return math.floor(n)
+end
+
 local function deny_response(retry_after, reason, headers)
     local h = {}
     if type(headers) == "table" then
@@ -271,8 +315,27 @@ function M.check(conf, customer_id, metric_name, quantity)
     -- uncached, those customers cost one quota call per request. A cached
     -- WARN still marks the response with X-RateLimit-Warning. DENY is cached
     -- until its Retry-After (see the module header).
+    local left_key = cache_key .. ":left"
     if dict and ttl_ms > 0 then
         local cached = dict:get(cache_key)
+        if cached == "HELD:ALLOW" or cached == "HELD:WARN" then
+            -- Spend one held call. incr is atomic across workers; nil means
+            -- the count expired, below 0 that the calls are spent.
+            local left = dict:incr(left_key, -1)
+            if left and left >= 0 then
+                if left == 0 then
+                    dict:delete(cache_key)
+                    dict:delete(left_key)
+                end
+                if cached == "HELD:WARN" then
+                    kong.response.set_header("X-RateLimit-Warning", "approaching-limit")
+                end
+                return false
+            end
+            dict:delete(cache_key)
+            dict:delete(left_key)
+            cached = nil
+        end
         if cached == "ALLOW" then
             return false
         elseif cached == "WARN" then
@@ -280,11 +343,12 @@ function M.check(conf, customer_id, metric_name, quantity)
             return false
         elseif type(cached) == "string" and cached:sub(1, 5) == "DENY:" then
             local entry = cjson.decode(cached:sub(6))
-            if type(entry) == "table" and tonumber(entry.until_at) then
-                local left = math.ceil(tonumber(entry.until_at) - ngx.now())
-                if left >= 1 then
-                    return deny_response(left, entry.reason, entry.headers)
-                end
+            local now = ngx.now()
+            if type(entry) == "table" and tonumber(entry.until_at) and tonumber(entry.until_at) > now then
+                -- reset_at: when the limit resets (2.8.6). An entry an older
+                -- version wrote (a reload keeps the dict) has only until_at.
+                local reset_at = tonumber(entry.reset_at) or tonumber(entry.until_at)
+                return deny_response(math.max(1, math.ceil(reset_at - now)), entry.reason, entry.headers)
             end
         end
     end
@@ -297,12 +361,16 @@ function M.check(conf, customer_id, metric_name, quantity)
     local httpc = http.new()
     httpc:set_timeout(conf.preflight_quota_timeout_ms or DEFAULT_TIMEOUT_MS)
 
+    -- A batch is counted in calls by the ingestor (a COUNT rule counts each
+    -- call 1 whatever its quantity); under other rules it holds no batch.
+    local batch = batch_size(conf)
     local res, err = httpc:request_uri(url, {
         method = "POST",
         body = cjson.encode({
             customerId = customer_id,
             metricName = metric_name,
             estimatedQuantity = qty,
+            batch = batch > 1 and batch or nil,
         }),
         -- X-API-Key alone, never Authorization: Bearer -- same reason as the
         -- ingest flush in event-buffer.lua. The ingestor's ApiKeyAuthFilter
@@ -349,23 +417,39 @@ function M.check(conf, customer_id, metric_name, quantity)
         -- body: the ingestor's own Retry-After header is retryAfterMs rounded
         -- DOWN, so a wait under a second used to reach the client as
         -- "Retry-After: 0" -- an invitation to retry at once.
+        -- The real wait (2.8.6): it used to be capped at DENY_MAX_SECONDS
+        -- along with the cache, so a client out of a monthly quota was told
+        -- to come back in a minute, every minute (MuleSoft sends the real
+        -- value). Only the cache below is capped now.
         local retry_ms = tonumber(data.retryAfterMs)
-        local retry_after = (retry_ms and retry_ms > 0) and math.max(1, math.ceil(retry_ms / 1000))
+        local retry_after = (retry_ms and retry_ms > 0)
+            and math.min(RETRY_AFTER_MAX_SECONDS, math.max(1, math.ceil(retry_ms / 1000)))
             or DENY_DEFAULT_SECONDS
-        if retry_after > DENY_MAX_SECONDS then retry_after = DENY_MAX_SECONDS end
         local headers = type(data.headers) == "table" and data.headers or nil
         local reason = type(data.reason) == "string" and data.reason or nil
         if dict and ttl_ms > 0 then
-            local entry = cjson.encode({ until_at = ngx.now() + retry_after, reason = reason,
-                                         headers = headers })
+            local now = ngx.now()
+            local ttl = math.min(retry_after, DENY_MAX_SECONDS)
+            local entry = cjson.encode({ until_at = now + ttl, reset_at = now + retry_after,
+                                         reason = reason, headers = headers })
             -- safe_set: a cache never evicts anything; a full dict just misses.
-            if entry then dict:safe_set(cache_key, "DENY:" .. entry, retry_after) end
+            if entry then dict:safe_set(cache_key, "DENY:" .. entry, ttl) end
         end
         return deny_response(retry_after, reason, headers)
     end
 
     if (data.decision == "ALLOW" or data.decision == "WARN") and dict and ttl_ms > 0 then
-        dict:safe_set(cache_key, data.decision, ttl_ms / 1000)
+        local held = held_calls(data)
+        if held == nil then
+            dict:safe_set(cache_key, data.decision, ttl_ms / 1000)
+        elseif held > 1 then
+            -- This call spends one; the rest go to the next calls. The count
+            -- first, so a worker never finds the mark without it.
+            dict:delete(cache_key)
+            if dict:safe_set(left_key, held - 1, HELD_TTL) then
+                dict:safe_set(cache_key, "HELD:" .. data.decision, HELD_TTL)
+            end
+        end
     end
 
     if data.decision == "WARN" then

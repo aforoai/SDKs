@@ -82,6 +82,7 @@ function newEnv(opts) {
         quota: opts.quota || (() => ({ status: 200, body: JSON.stringify({ success: true, data: { decision: 'ALLOW' } }) })),
         ingest: opts.ingest || ((req) => ({ status: 202, body: JSON.stringify({ success: true, data: { accepted: JSON.parse(req.body).events.length, failed: 0, errors: [] } }) })),
         jwt: opts.jwt,
+        jwtSkipsUnsetAudience: opts.jwtSkipsUnsetAudience,
         tokenStatus: opts.tokenStatus || (() => ({ status: 200, body: JSON.stringify({ revoked: false, reason: null }) })),
         pubsub: opts.pubsub || (() => ({ ok: true })),
         log: [],
@@ -721,10 +722,54 @@ test('refused or unmetered calls publish nothing', () => {
 // ─────────────────────────────────────────────────────────────────────────
 section('Optional Aforo JWT');
 
+const AUD = 'https://api.aforo.ai';
+function audienceEnv(kvm, extra) {
+    return newEnv(Object.assign({
+        kvm: Object.assign({ jwt_validation_enabled: 'true', aforo_jwks_uri: 'u', aforo_jwt_issuer: 'i' }, kvm),
+        jwt: (token) => ({
+            string: { aud: AUD, tenant_id: TENANT },
+            array: { aud: ['https://other.example', AUD], tenant_id: TENANT },
+            wrong: { aud: 'https://other.example', tenant_id: TENANT },
+            prefix: { aud: AUD + '/v1', tenant_id: TENANT },
+            none: { tenant_id: TENANT }
+        })[token] || null
+    }, extra || {}));
+}
+const withToken = (t) => ({ headers: Object.assign({ authorization: 'Bearer ' + t }, KEY) });
+
+test('jwt_audience (G326): aud as a string or in an array is accepted; wrong, longer or missing is 401 and not metered', () => {
+    for (const t of ['string', 'array']) {
+        const r = call(audienceEnv({ jwt_audience: AUD }), withToken(t));
+        assert.strictEqual(r.accessFault, null, t);
+        assert.strictEqual(r.events.length, 1, t);
+    }
+    for (const t of ['wrong', 'prefix', 'none']) {
+        const r = call(audienceEnv({ jwt_audience: AUD }), withToken(t));
+        assert.strictEqual(r.accessFault && r.accessFault.status, 401, t);
+        assert.strictEqual(r.events.length, 0, t);
+    }
+});
+
+test('jwt_audience not set or blank: every JWT is refused, also if VerifyJWT skips an unset audience', () => {
+    for (const kvm of [{}, { jwt_audience: '' }, { jwt_audience: '  ' }]) {
+        assert.strictEqual(call(audienceEnv(kvm), withToken('string')).accessFault.status, 401);
+    }
+    const r = call(audienceEnv({}, { jwtSkipsUnsetAudience: true }), withToken('string'));
+    assert.strictEqual(r.accessFault.status, 401);
+    assert.strictEqual(JSON.parse(r.accessFault.body).error_description, 'AUDIENCE_NOT_CONFIGURED');
+    assert.strictEqual(r.events.length, 0);
+});
+
+test('jwt_audience not set with jwt_validation_enabled off: nothing changes', () => {
+    const r = call(newEnv(), { headers: KEY });
+    assert.strictEqual(r.accessFault, null);
+    assert.strictEqual(r.events.length, 1);
+});
+
 test('jwt_validation_enabled: claims copied, keyId in metadata, headers forwarded', () => {
     const env = newEnv({
-        kvm: { jwt_validation_enabled: 'true', aforo_jwks_uri: 'https://auth.aforo.ai/jwks', aforo_jwt_issuer: 'https://auth.aforo.ai' },
-        jwt: (token, cfg) => (token === 'good' && cfg.jwksUri && cfg.issuer ? { tenant_id: TENANT, customer_id: 'cust-1', key_id: 'key-7' } : null)
+        kvm: { jwt_validation_enabled: 'true', aforo_jwks_uri: 'https://auth.aforo.ai/jwks', aforo_jwt_issuer: 'https://auth.aforo.ai', jwt_audience: AUD },
+        jwt: (token, cfg) => (token === 'good' && cfg.jwksUri && cfg.issuer ? { aud: AUD, tenant_id: TENANT, customer_id: 'cust-1', key_id: 'key-7' } : null)
     });
     const r = call(env, { headers: Object.assign({ authorization: 'Bearer good' }, KEY) });
     assert.strictEqual(r.accessFault, null);
@@ -735,8 +780,8 @@ test('jwt_validation_enabled: claims copied, keyId in metadata, headers forwarde
 
 test('jwt_validation_enabled: no token 401; token for another tenant 401', () => {
     const env = newEnv({
-        kvm: { jwt_validation_enabled: 'true', aforo_jwks_uri: 'u', aforo_jwt_issuer: 'i' },
-        jwt: (token) => (token === 'other' ? { tenant_id: 'tenant-2' } : null)
+        kvm: { jwt_validation_enabled: 'true', aforo_jwks_uri: 'u', aforo_jwt_issuer: 'i', jwt_audience: AUD },
+        jwt: (token) => (token === 'other' ? { aud: AUD, tenant_id: 'tenant-2' } : null)
     });
     assert.strictEqual(call(env, { headers: KEY }).accessFault.status, 401);
     const r = call(env, { headers: Object.assign({ authorization: 'Bearer other' }, KEY) });
@@ -747,16 +792,16 @@ test('jwt_validation_enabled: no token 401; token for another tenant 401', () =>
 // ─────────────────────────────────────────────────────────────────────────
 section('JWT revocation (token-status, same contract as Azure APIM)');
 
-const JWT_KVM = { jwt_validation_enabled: 'true', aforo_jwks_uri: 'u', aforo_jwt_issuer: 'i', aforo_org_service_url: ORG_URL + '/' };
+const JWT_KVM = { jwt_validation_enabled: 'true', aforo_jwks_uri: 'u', aforo_jwt_issuer: 'i', jwt_audience: AUD, aforo_org_service_url: ORG_URL + '/' };
 const EXP = Math.floor(1760000000000 / 1000) + 600;
 function jwtEnv(opts) {
     opts = opts || {};
     return newEnv({
         kvm: Object.assign({}, JWT_KVM, opts.kvm || {}),
         jwt: (token) => ({
-            good: { tenant_id: TENANT, jti: 'jti-1', key_id: 'key-7', client_id: 'cli 1', exp: EXP },
-            nojti: { tenant_id: TENANT },
-            other: { tenant_id: 'tenant-2', jti: 'jti-9' }
+            good: { aud: AUD, tenant_id: TENANT, jti: 'jti-1', key_id: 'key-7', client_id: 'cli 1', exp: EXP },
+            nojti: { aud: AUD, tenant_id: TENANT },
+            other: { aud: AUD, tenant_id: 'tenant-2', jti: 'jti-9' }
         })[token] || null,
         tokenStatus: opts.tokenStatus
     });

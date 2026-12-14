@@ -1,0 +1,466 @@
+{
+  "script": "mcp-answer",
+  "base": {
+    "vars": {
+      "aforoCfg": {
+        "productType": "MCP_SERVER",
+        "excludeStatusCodes": [
+          401,
+          403,
+          429
+        ]
+      },
+      "aforoReq": {
+        "method": "POST",
+        "path": "/mcp",
+        "excluded": false,
+        "cors": false,
+        "plan": {
+          "productType": "MCP_SERVER",
+          "tools": true,
+          "plain": false,
+          "calls": [
+            {
+              "toolName": "send_sms",
+              "id": 1
+            }
+          ]
+        }
+      },
+      "aforoFlowFailed": false
+    },
+    "attributes": {
+      "statusCode": 200,
+      "headers": {
+        "content-type": "application/json",
+        "content-length": "120"
+      }
+    }
+  },
+  "cases": [
+    {
+      "name": "a 2xx JSON answer to a tools/call with an id, declared length under 1 MiB, is read",
+      "expect": {
+        "read": true,
+        "reason": null
+      }
+    },
+    {
+      "name": "a 2xx SSE answer with a declared length is read (the events script parses it as SSE)",
+      "attributes": {
+        "headers": {
+          "content-type": "text/event-stream"
+        }
+      },
+      "expect": {
+        "read": true,
+        "reason": null
+      }
+    },
+    {
+      "name": "201 is read too (any 2xx)",
+      "attributes": {
+        "statusCode": 201
+      },
+      "expect": {
+        "read": true,
+        "reason": null
+      }
+    },
+    {
+      "name": "exactly 1 MiB is read",
+      "attributes": {
+        "headers": {
+          "Content-Length": "1048576",
+          "content-length": null
+        }
+      },
+      "expect": {
+        "read": true,
+        "reason": null
+      }
+    },
+    {
+      "name": "over 1 MiB is not read",
+      "attributes": {
+        "headers": {
+          "content-length": "1048577"
+        }
+      },
+      "expect": {
+        "read": false,
+        "reason": "the answer is over 1 MiB"
+      }
+    },
+    {
+      "name": "a chunked answer (a streamed SSE answer) is not read, so it still streams",
+      "attributes": {
+        "headers": {
+          "content-type": "text/event-stream",
+          "transfer-encoding": "chunked",
+          "content-length": null
+        }
+      },
+      "expect": {
+        "read": false,
+        "reason": "the answer has Transfer-Encoding and no declared length"
+      }
+    },
+    {
+      "name": "Transfer-Encoding wins over a Content-Length",
+      "attributes": {
+        "headers": {
+          "Transfer-Encoding": "chunked"
+        }
+      },
+      "expect": {
+        "read": false,
+        "reason": "the answer has Transfer-Encoding and no declared length"
+      }
+    },
+    {
+      "name": "no Content-Length is not read",
+      "attributes": {
+        "headers": {
+          "content-length": null
+        }
+      },
+      "expect": {
+        "read": false,
+        "reason": "the answer has no usable Content-Length"
+      }
+    },
+    {
+      "name": "a non-numeric Content-Length is not read",
+      "attributes": {
+        "headers": {
+          "content-length": "12abc"
+        }
+      },
+      "expect": {
+        "read": false,
+        "reason": "the answer has no usable Content-Length"
+      }
+    },
+    {
+      "name": "a negative Content-Length is not read",
+      "attributes": {
+        "headers": {
+          "content-length": "-1"
+        }
+      },
+      "expect": {
+        "read": false,
+        "reason": "the answer has no usable Content-Length"
+      }
+    },
+    {
+      "name": "Content-Length with spaces is trimmed",
+      "attributes": {
+        "headers": {
+          "content-length": " 20 "
+        }
+      },
+      "expect": {
+        "read": true,
+        "reason": null
+      }
+    },
+    {
+      "name": "first of repeated Content-Length values",
+      "attributes": {
+        "headers": {
+          "content-length": [
+            "30",
+            "2000000"
+          ]
+        }
+      },
+      "expect": {
+        "read": true,
+        "reason": null
+      }
+    },
+    {
+      "name": "a compressed answer is not read (gzip)",
+      "attributes": {
+        "headers": {
+          "content-encoding": "gzip"
+        }
+      },
+      "expect": {
+        "read": false,
+        "reason": "the answer is compressed (Content-Encoding)"
+      }
+    },
+    {
+      "name": "Content-Encoding is matched case-insensitively (header and value)",
+      "attributes": {
+        "headers": {
+          "Content-Encoding": "BR"
+        }
+      },
+      "expect": {
+        "read": false,
+        "reason": "the answer is compressed (Content-Encoding)"
+      }
+    },
+    {
+      "name": "Content-Encoding identity is not compression: read",
+      "attributes": {
+        "headers": {
+          "content-encoding": "Identity"
+        }
+      },
+      "expect": {
+        "read": true,
+        "reason": null
+      }
+    },
+    {
+      "name": "an empty Content-Encoding is not compression: read",
+      "attributes": {
+        "headers": {
+          "content-encoding": ""
+        }
+      },
+      "expect": {
+        "read": true,
+        "reason": null
+      }
+    },
+    {
+      "name": "a 500 answer is not read: its HTTP status decides (no reason logged)",
+      "attributes": {
+        "statusCode": 500
+      },
+      "expect": {
+        "read": false,
+        "reason": null
+      }
+    },
+    {
+      "name": "a 302 answer is not read",
+      "attributes": {
+        "statusCode": 302
+      },
+      "expect": {
+        "read": false,
+        "reason": null
+      }
+    },
+    {
+      "name": "a 1xx answer is not read",
+      "attributes": {
+        "statusCode": 101
+      },
+      "expect": {
+        "read": false,
+        "reason": null
+      }
+    },
+    {
+      "name": "no status is not read",
+      "attributes": {
+        "statusCode": null
+      },
+      "expect": {
+        "read": false,
+        "reason": null
+      }
+    },
+    {
+      "name": "an API that failed (on-error-propagate) is never read",
+      "vars": {
+        "aforoFlowFailed": true
+      },
+      "expect": {
+        "read": false,
+        "reason": null
+      }
+    },
+    {
+      "name": "a non-MCP product is never read",
+      "vars": {
+        "aforoCfg": {
+          "productType": "API"
+        }
+      },
+      "expect": {
+        "read": false,
+        "reason": null
+      }
+    },
+    {
+      "name": "an AI_AGENT product is never read",
+      "vars": {
+        "aforoCfg": {
+          "productType": "AI_AGENT"
+        }
+      },
+      "expect": {
+        "read": false,
+        "reason": null
+      }
+    },
+    {
+      "name": "a GET on the MCP endpoint is never read",
+      "vars": {
+        "aforoReq": {
+          "method": "GET"
+        }
+      },
+      "expect": {
+        "read": false,
+        "reason": null
+      }
+    },
+    {
+      "name": "a tools/call without an id (a notification) is not read: nothing answers it",
+      "vars": {
+        "aforoReq": {
+          "plan": {
+            "calls": [
+              {
+                "toolName": "send_sms",
+                "id": null
+              }
+            ]
+          }
+        }
+      },
+      "expect": {
+        "read": false,
+        "reason": null
+      }
+    },
+    {
+      "name": "an unread request body (one tools/call, toolName unknown, no id) is not read",
+      "vars": {
+        "aforoReq": {
+          "plan": {
+            "calls": [
+              {
+                "toolName": "unknown",
+                "id": null
+              }
+            ]
+          }
+        }
+      },
+      "expect": {
+        "read": false,
+        "reason": null
+      }
+    },
+    {
+      "name": "no tools/call (tools/list, initialize) is not read",
+      "vars": {
+        "aforoReq": {
+          "plan": {
+            "tools": false,
+            "calls": []
+          }
+        }
+      },
+      "expect": {
+        "read": false,
+        "reason": null
+      }
+    },
+    {
+      "name": "a batch with one call that has an id is read",
+      "vars": {
+        "aforoReq": {
+          "plan": {
+            "calls": [
+              {
+                "toolName": "a",
+                "id": null
+              },
+              {
+                "toolName": "b",
+                "id": "req-b"
+              }
+            ]
+          }
+        }
+      },
+      "expect": {
+        "read": true,
+        "reason": null
+      }
+    },
+    {
+      "name": "a string id is an id",
+      "vars": {
+        "aforoReq": {
+          "plan": {
+            "calls": [
+              {
+                "toolName": "a",
+                "id": "abc"
+              }
+            ]
+          }
+        }
+      },
+      "expect": {
+        "read": true,
+        "reason": null
+      }
+    },
+    {
+      "name": "an excluded path is not read",
+      "vars": {
+        "aforoReq": {
+          "excluded": true
+        }
+      },
+      "expect": {
+        "read": false,
+        "reason": null
+      }
+    },
+    {
+      "name": "a CORS preflight is not read",
+      "vars": {
+        "aforoReq": {
+          "cors": true
+        }
+      },
+      "expect": {
+        "read": false,
+        "reason": null
+      }
+    },
+    {
+      "name": "an excluded status code is not read (no event is built)",
+      "vars": {
+        "aforoCfg": {
+          "excludeStatusCodes": [
+            200
+          ]
+        }
+      },
+      "expect": {
+        "read": false,
+        "reason": null
+      }
+    },
+    {
+      "name": "a 204 without a body is not read",
+      "attributes": {
+        "statusCode": 204,
+        "headers": {
+          "content-length": null,
+          "content-type": null
+        }
+      },
+      "expect": {
+        "read": false,
+        "reason": "the answer has no usable Content-Length"
+      }
+    }
+  ]
+}

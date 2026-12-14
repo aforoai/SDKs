@@ -129,11 +129,21 @@ if (skip) {
 }
 
 // Optional Aforo JWT (jwt_validation_enabled): a token for another tenant is
-// refused, as in Kong. AforoJwtValidation already checked its signature.
+// refused, as in Kong. AforoJwtValidation already checked its signature, issuer
+// and audience. Without KVM jwt_audience no token is accepted (G326), whatever
+// VerifyJWT does with an unset <Audience>.
 if (aforoFlag('jwtValidationEnabled', false)) {
     var jwtTenant = aforoTrim(aforoStr('aforo.jwt.tenant_id'));
     var tenant = aforoCfg('tenantId');
-    if (!jwtTenant || !tenant || jwtTenant !== tenant) {
+    if (!aforoCfg('jwtAudience')) {
+        print('[aforo-access] jwt_validation_enabled is set but jwt_audience is not: every JWT is ' +
+            'refused. Set jwt_audience to the aud of your tokens (Aforo: https://api.aforo.ai)');
+        context.setVariable('aforo.access.jwtRejected', 'true');
+        context.setVariable('aforo.access.jwtRejectedBody', JSON.stringify({
+            error: 'invalid_token',
+            error_description: 'AUDIENCE_NOT_CONFIGURED'
+        }));
+    } else if (!jwtTenant || !tenant || jwtTenant !== tenant) {
         context.setVariable('aforo.access.jwtRejected', 'true');
         context.setVariable('aforo.access.jwtRejectedBody', JSON.stringify({
             error: 'invalid_token',

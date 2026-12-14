@@ -1,6 +1,7 @@
 <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <!-- 401 for a valid Aforo JWT issued for another tenant than KVM tenant_id
-     (or with no tenant_id claim). -->
+     (or with no tenant_id claim), and for any JWT while KVM jwt_audience is
+     not set (AUDIENCE_NOT_CONFIGURED, 3.2.0). -->
 <RaiseFault name="AforoJwtRejected" continueOnError="false" enabled="true">
     <DisplayName>Aforo Access - JWT For Another Tenant (401)</DisplayName>
     <FaultResponse>

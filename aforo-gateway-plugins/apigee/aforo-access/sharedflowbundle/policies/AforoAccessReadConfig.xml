@@ -65,6 +65,9 @@
     <Get assignTo="private.aforo.jwtIssuer">
         <Key><Parameter>aforo_jwt_issuer</Parameter></Key>
     </Get>
+    <Get assignTo="private.aforo.jwtAudience">
+        <Key><Parameter>jwt_audience</Parameter></Key>
+    </Get>
     <!-- Revocation of a verified Aforo JWT (see aforo-jwt-revocation.js) -->
     <Get assignTo="private.aforo.orgServiceUrl">
         <Key><Parameter>aforo_org_service_url</Parameter></Key>

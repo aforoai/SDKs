@@ -2,7 +2,7 @@
 
 One custom policy, **`aforo-metering`**, that Aforo applies to an API instance in Anypoint API Manager. On every call it checks the end customer's **Aforo API key**, refuses a customer whose hard limit is used up (**429**), lets the call through, and sends the call's usage to Aforo after the response. Your API needs no Aforo code.
 
-**Version:** 3.3.0 · Apache-2.0 · [Changelog](CHANGELOG.md) · [User guide](USER_GUIDE.md)
+**Version:** 3.4.0 · Apache-2.0 · [Changelog](CHANGELOG.md) · [User guide](USER_GUIDE.md)
 
 Target: **Mule 4 runtimes as API gateways** (CloudHub, CloudHub 2.0, Runtime Fabric, hybrid), Mule 4.4 or later, Java 8, 11 or 17. Flex Gateway is not covered (it needs a separate PDK policy).
 
@@ -14,7 +14,7 @@ Aforo's organization service does this when you connect your Anypoint org and de
 
 | What | Where | Notes |
 |---|---|---|
-| Policy asset `aforo-metering` **3.3.0** | your org's Exchange, groupId = your **Anypoint organization id** | the jar `aforo-metering-3.3.0-mule-policy.jar` plus its definition [`aforo-metering.yaml`](aforo-metering/aforo-metering.yaml) (classifier `policy-definition`) |
+| Policy asset `aforo-metering` **3.4.0** | your org's Exchange, groupId = your **Anypoint organization id** | the jar `aforo-metering-3.4.0-mule-policy.jar` plus its definition [`aforo-metering.yaml`](aforo-metering/aforo-metering.yaml) (classifier `policy-definition`) |
 | The policy, applied to each API instance | API Manager, per API instance (and environment) | with the [configuration properties](USER_GUIDE.md#configuration-properties) for the Aforo product it sells: `aforo-product-id`, `product-type`, metrics, quota |
 | The product ↔ API instance mapping | Aforo, `gateway_product_meterings` | provider `mulesoft`, `gateway_resource_id` = the API instance id |
 
@@ -82,8 +82,23 @@ Every event carries `customerId`, `metricName`, `quantity`, `idempotencyKey` (a 
 
 - **Metric**: upstream `X-Aforo-Metric`, else the first matching `metric-mappings` rule (Kong's Lua patterns), else for a tool call the product's `default-metric` (unless it is `api_calls`) or `mcp_server.tool_invocations`, else `default-metric`, else `api_calls`. The pre-flight quota check asks about the same metric, minus the response header it cannot know yet.
 - **Quantity**: upstream `X-Aforo-Quantity` (name: `quantity-header`; a positive number, rounded to 6 decimals), else 1.
-- **`executionStatus`**, the table every Aforo gateway uses: 2xx/3xx `SUCCESS`, 408/504 `TIMEOUT`, 499 `CANCELLED`, 400/422 `VALIDATION_FAILED`, 401/403/429 `BLOCKED`, any other 4xx/5xx `ERROR`. `status-outcomes` overrides it per code.
+- **`executionStatus`**, the table every Aforo gateway uses: 2xx/3xx `SUCCESS`, 408/504 `TIMEOUT`, 499 `CANCELLED`, 400/422 `VALIDATION_FAILED`, 401/403/429 `BLOCKED`, any other 4xx/5xx `ERROR`. `status-outcomes` overrides it per code. An MCP tool call answered 2xx takes the outcome of its JSON-RPC answer when the policy read it (below).
 - **Not metered**: `exclude-paths` (default `/health`, `/ready`, `/metrics` and the paths below them), `exclude-status-codes` (default 401, 403, 429), CORS preflights. The key is still checked on excluded paths.
+
+**A failed MCP tool is metered `ERROR`, not `SUCCESS` (3.4.0, as Kong 2.8.5).** An MCP tool reports its own failure inside an HTTP 200: `"result": {"isError": true, ...}`, or a JSON-RPC `error` object. On an `MCP_SERVER` product the policy reads your API's answer to a POST that carries a `tools/call` with an `id`, and gives each such call the outcome of the answer with the same `id`, as Aforo's MCP SDKs report it:
+
+| Answer to the call | `executionStatus` |
+|---|---|
+| `error` object with `code` `-32001` (request timeout) | `TIMEOUT` |
+| any other `error` object | `ERROR` |
+| `result` with `"isError": true` | `ERROR` |
+| any other `result` | `SUCCESS` |
+
+- The answer is read only when it is 2xx, not compressed (no `Content-Encoding`, or `identity`) and declares its length (`Content-Length`, no `Transfer-Encoding`) of at most 1 MiB. It is read, never changed: your API's response reaches the client byte for byte.
+- A JSON answer is one message or a batch; a `text/event-stream` (SSE) answer is read event by event (each event's `data:` lines, joined with newlines, are one JSON value). In a batch each call is matched to its answer by `id`; the string `"1"` and the number `1` are different ids.
+- Everything else keeps the HTTP status outcome above: a call without an `id` (a notification), a non-2xx answer, a compressed, chunked or over-1 MiB answer, an answer that is not JSON or SSE, and a call whose `id` is not in the answer. A chunked answer, which is how a streamed SSE answer usually arrives, is not read, so it still streams to the client: see [Known differences](#known-differences-from-kong-and-apigee).
+- When a call's answer is found, it decides the call's outcome, as on Kong; `status-outcomes` applies to the other calls. `statusCode` stays the HTTP status. Notifications, other MCP methods and the other product types are unchanged.
+- Why it matters: `OUTCOME_BASED` pricing weights and SUCCESS-only metric filters can now leave a failed tool call out. Before, the buyer paid for a tool that failed.
 
 ### Optional upstream response headers
 
@@ -114,7 +129,7 @@ Every event carries `customerId`, `metricName`, `quantity`, `idempotencyKey` (a 
 - **A failed delivery puts its events back.** Events still unsent after the third attempt (or when a delivery fails unexpectedly) go back to the pending store for a later call's delivery, with the same idempotency keys. Each event counts its put-backs; after 3 it is dropped with `USAGE DROPPED after 3 put-backs`, having been through 4 deliveries of up to 3 attempts. Permanently rejected events and refused batches are never put back. Put-back events wait for the next call: on an API that then goes quiet they are sent when traffic returns, or expire.
 - **Limits.** At most 16 deliveries run at once per policy instance, and at most `pending-max-entries` calls' usage waits (default 10000); past that new usage is dropped with a `USAGE DROPPED: the pending store is full` warning. Waiting usage older than `pending-ttl-s` (default 900 s) is discarded by the runtime; a put-back starts a new lifetime. The policy does not split a batch on 413.
 - **What a restart loses.** The pending store is in memory (`persistent="false"`, per worker): no usage survives a runtime restart, a redeploy of the API, or a policy change that re-applies the policy. Lost at that moment: the events waiting in the pending store (at most `pending-max-entries` calls' usage) and the events the running deliveries have claimed (at most 16 × 500). In normal operation both are a few seconds of traffic; during an ingestor outage they grow towards those limits. A persistent store or Anypoint MQ is not offered: CloudHub bills persistent object stores per operation.
-- Warnings that could repeat on every call (introspection or quota unavailable, pending store full, usage that may have expired) are logged once a minute.
+- Warnings that could repeat on every call (introspection or quota unavailable, pending store full, usage that may have expired, an MCP tool answer that could not be read) are logged once a minute.
 
 Sizing the defaults: a delivery ends within about 45 s when the ingestor does not answer (three 10 s timeouts and two jittered waits), or 150 s when it keeps sending the longest `Retry-After`. Usage therefore waits at most a few such rounds before it is sent or put back with a new lifetime, well inside 900 s. One call's entry is about 1 KB, so 10000 entries hold about 10 MB of heap and cover, for example, 100 calls a second through a 100 s ingestor outage. Raise `pending-max-entries` for more traffic or longer outages if the worker has the memory.
 
@@ -125,7 +140,7 @@ The pending store's size is counted from a key listing, since the ObjectStore ha
 ```bash
 cd aforo-gateway-plugins/mulesoft/aforo-metering
 docker run --rm -v "$PWD":/src -v "$HOME/.m2":/root/.m2 -w /src eclipse-temurin:17 ./mvnw -B -ntp clean package
-# -> target/aforo-metering-3.3.0-mule-policy.jar
+# -> target/aforo-metering-3.4.0-mule-policy.jar
 ```
 
 Everything resolves from MuleSoft's public repository (`repository.mulesoft.org/releases`) and Maven Central: no Anypoint or Nexus EE credentials. The policy bundles the HTTP connector 1.10.3, the ObjectStore connector 1.2.2, the Java module 1.2.16 and the secure configuration property module 1.2.7. `./mvnw deploy -Danypoint.org.id=<org id>` publishes the jar and the definition to your Exchange (credentials in `~/.m2/settings.xml`, server id `exchange-server`).
@@ -142,9 +157,9 @@ docker run --rm -v "$PWD":/src -w /src node:22 node mulesoft/tests/policy.test.c
 mulesoft/tests/run-dataweave.sh
 ```
 
-- `dataweave.test.cjs` reads the scripts straight out of `template.xml` (the only copy) and runs them against [`tests/fixtures/`](tests/fixtures): configuration parsing and Lua patterns, the key and its hash, identity and cache decisions (fresh, stale, negative, `expiresAt`, failures, fail-open), quota decisions, the events of all four product types with MCP batches and protocol messages, and the ingestor's 202 handling.
-- `flow.test.cjs` runs delivery scenarios with the same scripts and an in-memory stand-in for the pending store and the ingestor: one call sends one unchanged request; waiting calls go out in one request with their own keys; two deliveries stepped through 63 interleavings never send the same event; failed events are put back and sent once by a later call; permanent rejects are not put back; the 500-event cap. The order of steps is restated in JavaScript, and `policy.test.cjs` pins the XML to that order.
-- `policy.test.cjs` checks what the CLI cannot: a delivery adds an entry to its request only after its own `os:remove` of that entry succeeded, the pending store is written under two kinds of key only, the store is not touched during the attempts, every property is declared and read exactly once, no property ever reaches DataWeave source text, the quota check and the key removal come before `execute-next`, a refusal never reaches `execute-next`, every variable read is written, the outbound calls' URLs and headers, and that the two copies of the metering block are identical.
+- `dataweave.test.cjs` reads the scripts straight out of `template.xml` (the only copy) and runs them against [`tests/fixtures/`](tests/fixtures): configuration parsing and Lua patterns, the key and its hash, identity and cache decisions (fresh, stale, negative, `expiresAt`, failures, fail-open), quota decisions, the events of all four product types with MCP batches and protocol messages, when an MCP tool's answer is read and the outcome it gives each call (JSON, SSE, batches by `id`), and the ingestor's 202 handling.
+- `flow.test.cjs` runs delivery scenarios with the same scripts and an in-memory stand-in for the pending store and the ingestor: one call sends one unchanged request; waiting calls go out in one request with their own keys; two deliveries stepped through 63 interleavings never send the same event; failed events are put back and sent once by a later call; permanent rejects are not put back; the 500-event cap. It also runs MCP tool calls from the request body through the answer read to their events (`request`, `mcp-answer`, `events`). The order of steps is restated in JavaScript, and `policy.test.cjs` pins the XML to that order.
+- `policy.test.cjs` checks what the CLI cannot: the MCP tool answer is read only behind the `mcp-answer` decision, in its own `try`, and nothing after `execute-next` sets the payload; a delivery adds an entry to its request only after its own `os:remove` of that entry succeeded, the pending store is written under two kinds of key only, the store is not touched during the attempts, every property is declared and read exactly once, no property ever reaches DataWeave source text, the quota check and the key removal come before `execute-next`, a refusal never reaches `execute-next`, every variable read is written, the outbound calls' URLs and headers, and that the two copies of the metering block are identical.
 - [`tests/policy-contract.md`](tests/policy-contract.md) is the checklist for a test API on a live runtime.
 
 ## What only a live runtime can prove
@@ -155,6 +170,7 @@ There is no Mule 4 runtime that runs a custom policy offline: policies need the 
 - **Key removal**: `propagateMessageTransformations="true"` on `http-policy:source` and the Java module rebuilding `HttpRequestAttributes` without the header (what MuleSoft's own `http-transform:remove-headers` does). If the runtime refuses it, the call still goes through, with the header, and the policy logs `could not remove the x-api-key header`.
 - **Refusals**: the listener building the 400/401/403/429/503 response from `HttpPolicyResponseAttributes`.
 - That an API error (APIkit 404, 5xx) reaches the policy's `on-error-propagate` with the error response's status, and that propagating it leaves the client's response unchanged.
+- **Reading the MCP tool answer** (3.4.0): that the payload after `execute-next` is a repeatable stream, so `payload.^raw` opens its own cursor and the client still receives the whole answer; that the response attributes carry the API's `Content-Length` / `Transfer-Encoding` / `Content-Encoding`; and that a `text/event-stream` payload can be read as raw bytes. If the read fails, the policy logs `could not read the MCP tool answer` and keeps the HTTP status outcome; the client's response is not touched.
 - That the gateway's Handlebars renders the pending store's `{{#if}}…{{else}}…{{/if}}` attributes (checked here with Handlebars.js only; the gateway uses its own implementation).
 - Batching under real load: that calls queue behind `async maxConcurrency="16"`, that a queued call's entry is claimed by an earlier delivery, and the `OS:KEY_NOT_FOUND` claim under real concurrency (read from the ObjectStore connector 1.2.2's code, not run).
 - Object store, `async maxConcurrency`, `foreach` and `until-successful` behaviour (the retry wait relies on `millisBetweenRetries` being read as an expression on entry, which Mule 4.4+ does); per-worker caches on multi-worker deployments.
@@ -172,7 +188,7 @@ There is no Mule 4 runtime that runs a custom policy offline: policies need the 
 - A quota WARN is not marked with `X-RateLimit-Warning` on the response (the response attributes are not rebuilt).
 - The MCP request body is read for `tools/call` detection only when the request declares its length (`Content-Length`, no `Transfer-Encoding`) and it is at most 1 MiB. A POST that is chunked, or over 1 MiB, may be a `tools/call`, so it is billed as **one** `tools/call` with `toolName: unknown` and the tool-call metric, quota check included, and a WARN `MCP request body not read (...)` is logged, at most once a minute per reason (DEBUG in between). This is fail-safe: without it a client avoids billing by sending `Transfer-Encoding: chunked`. The cost is that a chunked `initialize` or `tools/list` bills as a tool call too and can get a 429, and a chunked batch bills as one. Clients that send `Content-Length` are unaffected. An error in the detection itself is logged at WARN and billed the same way; it never refuses the call. Mule gives DataWeave no way to read only the first 1 MiB of a repeatable stream without buffering all of it, so an undeclared length is not read at all.
 - A malformed MCP request body (not JSON-RPC 2.0) is refused here with 400, as in Kong 2.8.5; Apigee passes it to the API unbilled.
-- A JSON-RPC error inside a 2xx MCP answer is not detected: the response body is streamed to the client and not read. MCP events are classified by HTTP status only. (Kong 2.8.5 reads the answer and meters such a call `ERROR`.)
+- An MCP tool's answer is read for its outcome only when it declares its length (`Content-Length`, no `Transfer-Encoding`), at most 1 MiB, and is not compressed. A chunked answer, a streamed SSE answer among them, keeps the HTTP status outcome (`SUCCESS` on a 200): reading it in the policy would hold the response until the stream ends. Kong 2.8.5 reads chunked and SSE answers too, because it sees each chunk as it passes. Azure APIM 2.7.0 reads JSON answers only.
 - Quantity comes from `X-Aforo-Quantity` or is 1; there is no `response_size` option.
 - No CORS bypass: apply MuleSoft's CORS policy before this one if browsers call the API.
 

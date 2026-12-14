@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!--
-  Aforo Usage Metering 3.3.0 - Mule 4 custom policy template.
+  Aforo Usage Metering 3.4.0 - Mule 4 custom policy template.
 
   One API call:
     1. Configuration. Every policy property arrives as the attribute value
@@ -24,7 +24,11 @@
     4. A refused call (401/403/429/503) is answered here: the upstream is not
        called and nothing is metered.
     5. The key header is removed from the request the API receives.
-    6. execute-next. The response goes back untouched.
+    6. execute-next. The response goes back untouched. On MCP_SERVER the
+       answer to a tools/call with an id is read, not changed, when it is
+       2xx, not compressed and declares a length of at most 1 MiB: a tool
+       that failed inside the 2xx (a JSON-RPC error, or isError true) is
+       metered ERROR, as on Kong (3.4.0; the mcp-answer script).
     7. Metering runs in an async scope on a copy of the event: the "events"
        script builds the call's events once (API / AGENTIC_API / AI_AGENT /
        MCP_SERVER, as the Kong and Apigee plugins do) and the call stores
@@ -1075,6 +1079,98 @@ vars.aforoForwardAttributes]]></ee:set-attributes>
                                     <choice>
                                         <when expression="#[vars.aforoAccess.outcome == 'allow']">
                                             <set-variable variableName="aforoEndMs" value="#[now() as Number {unit: 'milliseconds'}]"/>
+                                            <!-- MCP tool outcome (3.4.0). An MCP tool reports its own failure
+                                                 inside a 2xx, so the answer to a tools/call with an id is read
+                                                 for the events script, when the mcp-answer script allows it.
+                                                 It is read, never changed: nothing here sets the payload, and
+                                                 with Mule's repeatable streams (the default) the read opens its
+                                                 own cursor, so the client still gets every byte, as with the
+                                                 request body above. The answer is read only when it declares a
+                                                 length of at most 1 MiB: a chunked answer (a streamed SSE
+                                                 answer among them) is not read, so it still streams. A failed
+                                                 read is logged at WARN, at most once a minute, and the HTTP
+                                                 status decides the outcome, as before. -->
+                                            <set-variable variableName="aforoAnswerText" value="#[null]"/>
+                                            <try>
+                                                <ee:transform>
+                                                    <ee:variables>
+                                                        <ee:set-variable variableName="aforoAnswer"><![CDATA[%dw 2.0
+// aforo-script: mcp-answer
+// Whether the API's answer to an MCP tools/call is read for the calls'
+// outcome (3.4.0, as Kong 2.8.5): see "MCP tool outcome" in the events
+// script. It is read only when all of these hold:
+//   - an MCP_SERVER POST with a tools/call that has an id (a call without
+//     one is a notification: nothing answers it); not an excluded path, a
+//     CORS preflight or an excluded status; the API did not fail
+//   - the answer is 2xx: any other status keeps its own outcome
+//   - it is not compressed (no Content-Encoding, or identity)
+//   - it declares its length (Content-Length, no Transfer-Encoding), at most
+//     1 MiB, as for the request body. A chunked answer, a streamed SSE
+//     answer among them, is not read: reading it here would hold the
+//     response until the stream ends, and Mule offers no way to read only
+//     the first 1 MiB of a stream.
+// "reason" says why a tool call's answer was not read (logged at DEBUG); it
+// is null when there was nothing to read.
+output application/java
+var MAX_ANSWER = 1048576
+var cfg = vars.aforoCfg
+var req = vars.aforoReq
+var plan = if (req.plan is Object) req.plan else {}
+fun header(hs, name) = do {
+  var all = valuesOf((if (hs is Object) hs else {}) filterObject ((v, k) -> (v != null) and (lower(k as String) == lower(name))))
+  var first = all[0]
+  var v = if (first is Array) first[0] else first
+  ---
+  if (v is String) trim(v) else if (v is Number) (v as String) else null
+}
+var status = if (attributes.statusCode is Number) attributes.statusCode else 0
+var answered = (cfg.productType == "MCP_SERVER") and (req.method == "POST") and (plan.tools == true)
+  and (not isEmpty((plan.calls default []) filter ((c) -> (c.id is String) or (c.id is Number))))
+var ce = header(attributes.headers, "content-encoding")
+var te = header(attributes.headers, "transfer-encoding")
+var cl = header(attributes.headers, "content-length")
+---
+if ((not answered) or (vars.aforoFlowFailed == true) or (status < 200) or (status > 299)
+    or (req.excluded == true) or (req.cors == true) or ((cfg.excludeStatusCodes default []) contains status))
+  {read: false, reason: null}
+else if ((ce != null) and (ce != "") and (lower(ce) != "identity")) {read: false, reason: "the answer is compressed (Content-Encoding)"}
+else if (te != null) {read: false, reason: "the answer has Transfer-Encoding and no declared length"}
+else if ((cl == null) or (not (cl matches /[0-9]{1,10}/))) {read: false, reason: "the answer has no usable Content-Length"}
+else if ((cl as Number) > MAX_ANSWER) {read: false, reason: "the answer is over 1 MiB"}
+else {read: true, reason: null}]]></ee:set-variable>
+                                                    </ee:variables>
+                                                </ee:transform>
+                                                <choice>
+                                                    <when expression="#[vars.aforoAnswer.read == true]">
+                                                        <set-variable variableName="aforoAnswerText" value="#[output application/java --- (payload.^raw default '') as String {encoding: 'UTF-8'}]"/>
+                                                    </when>
+                                                    <when expression="#[vars.aforoAnswer.reason != null]">
+                                                        <logger level="DEBUG" message="#['[aforo-metering] MCP tool answer not read (' ++ vars.aforoAnswer.reason ++ '); the HTTP status decides the outcome of its tool calls']"/>
+                                                    </when>
+                                                </choice>
+                                                <error-handler>
+                                                    <on-error-continue type="ANY" logException="false">
+                                                        <set-variable variableName="aforoAnswerText" value="#[null]"/>
+                                                        <set-variable variableName="aforoAnswerError" value="#[error.description default 'unknown error']"/>
+                                                        <try>
+                                                            <os:retrieve key="#['warn|mcp-answer']" objectStore="{{{policyId}}}-aforo-state" target="aforoWarnedAt">
+                                                                <os:default-value>#[0]</os:default-value>
+                                                            </os:retrieve>
+                                                            <choice>
+                                                                <when expression="#[(vars.aforoEndMs - (vars.aforoWarnedAt default 0)) >= 60000]">
+                                                                    <logger level="WARN" message="#['[aforo-metering] could not read the MCP tool answer, so the HTTP status decides the outcome of its tool calls: ' ++ (vars.aforoAnswerError default 'unknown error') ++ '. Repeats suppressed for 60 s.']"/>
+                                                                    <os:store key="#['warn|mcp-answer']" objectStore="{{{policyId}}}-aforo-state">
+                                                                        <os:value>#[vars.aforoEndMs]</os:value>
+                                                                    </os:store>
+                                                                </when>
+                                                            </choice>
+                                                            <error-handler>
+                                                                <on-error-continue type="ANY" logException="false"/>
+                                                            </error-handler>
+                                                        </try>
+                                                    </on-error-continue>
+                                                </error-handler>
+                                            </try>
                                             <ee:transform>
                                                 <ee:variables>
                                                     <ee:set-variable variableName="aforoEvents"><![CDATA[%dw 2.0
@@ -1094,6 +1190,9 @@ vars.aforoForwardAttributes]]></ee:set-attributes>
 // credential: each of a customer's agents is billed as itself.
 // A present but unusable identity header skips the event rather than billing
 // a different identity.
+// executionStatus comes from the HTTP status (status-outcomes first); an MCP
+// tool call whose 2xx answer was read takes the outcome of that answer (see
+// "MCP tool outcome" below).
 import * from dw::Crypto
 import toHex from dw::core::Binaries
 import charCode from dw::core::Strings
@@ -1162,6 +1261,55 @@ var skipReason =
   else if (metricHeader.bad != null) "unusable X-Aforo-Metric response header"
   else null
 
+// ── MCP tool outcome, from the API's JSON-RPC answer (3.4.0, as Kong 2.8.5) ──
+// An MCP tool reports its own failure inside an HTTP 2xx: a JSON-RPC error,
+// or a result with "isError": true. When the answer was read
+// (vars.aforoAnswerText, see the mcp-answer script), each tools/call with an
+// id takes the outcome of the answer with the same id, as Aforo's MCP SDKs
+// report it:
+//   error object with code -32001 (request timeout)   TIMEOUT
+//   any other error object                            ERROR
+//   result with "isError": true                       ERROR
+//   any other result                                  SUCCESS
+// Only on a 2xx. A call without an id, whose answer was not read, or that
+// has no answer with its id keeps the HTTP status outcome. The answer is one
+// JSON value (a message or a batch); with Content-Type text/event-stream it
+// is a stream of events, and the data lines of each event, joined with
+// newlines, are one JSON value. Anything that is not JSON is skipped. Ids
+// match by type and value: the string "1" is not the number 1. Of two
+// answers with the same id the last counts.
+var answerText = if ((vars.aforoAnswerText is String) and (status >= 200) and (status <= 299)) vars.aforoAnswerText else null
+fun jsonMessages(t) = do {
+  var v = dw::Runtime::try(() -> read(t, "application/json")).result
+  ---
+  if (v is Array) v else if (v is Object) [v] else []
+}
+var answerMessages =
+  if (answerText == null) []
+  else if (lower(header(attributes.headers, "content-type") default "") contains "text/event-stream")
+    flatten((answerText splitBy /\r?\n\r?\n/) map ((block) -> do {
+      var data = ((block splitBy /\r?\n/) filter ($ startsWith "data:")) map ($ replace /^data: ?/ with "")
+      ---
+      if (isEmpty(data)) [] else jsonMessages(data joinBy "\n")
+    }))
+  else jsonMessages(answerText)
+fun isTimeout(code) =
+  if (code is Number) (code == -32001)
+  else if (code is String) (dw::Runtime::try(() -> trim(code) as Number).result == -32001)
+  else false
+var answers = ((answerMessages filter ((m) -> (m is Object) and ((m.id is String) or (m.id is Number))))
+  map ((m) -> {
+    id: m.id,
+    outcome:
+      if (m.error is Object) (if (isTimeout(m.error.code)) "TIMEOUT" else "ERROR")
+      else if ((m.result is Object) and ((m.result.*isError default []) contains true)) "ERROR"
+      else if (m.result?) "SUCCESS"
+      else null
+  })) filter ($.outcome != null)
+fun toolOutcome(id) =
+  if (not ((id is String) or (id is Number))) null
+  else (answers filter ((a) -> ((a.id is String) == (id is String)) and (a.id == id)))[-1].outcome
+
 // ── MCP tool calls ──
 var mcpAgent = upstream("X-Aforo-Agent-Id", MAX.agentId)
 var mcpSessionHeader = upstream("X-Aforo-Session-Id", MAX.sessionId)
@@ -1184,6 +1332,7 @@ var toolEvents = if ((skipReason != null) or (not plan.tools) or (toolProblem !=
       ---
       if (t == "") "unknown" else t
     }
+    var outcome = toolOutcome(call.id)
     ---
     {
       productType: "MCP_SERVER",
@@ -1195,7 +1344,8 @@ var toolEvents = if ((skipReason != null) or (not plan.tools) or (toolProblem !=
       toolName: tool,
       agentId: mcpAgent.value default (keyAgent default customerId),
       (sessionId: mcpSession.value) if (mcpSession.value != null),
-      executionDurationMs: elapsed
+      executionDurationMs: elapsed,
+      (executionStatus: outcome) if (outcome != null)
     }
   })
 
@@ -1240,7 +1390,7 @@ var built = (toolEvents ++ plainEvents) map ((e) -> e ++ {
   httpMethod: if (sizeOf(req.method default "") > 16) req.method[0 to 15] else (req.method default ""),
   statusCode: status,
   responseTimeMs: elapsed,
-  (executionStatus: executionStatus) if (executionStatus != null),
+  (executionStatus: executionStatus) if ((executionStatus != null) and (e.executionStatus == null)),
   trace: req.trace,
   metadata: {
     gateway: "mulesoft",
@@ -1283,6 +1433,10 @@ var dropped = ((checked filter ($.problem != null)) map $.problem)
 }]]></ee:set-variable>
                                                 </ee:variables>
                                             </ee:transform>
+                                            <!-- The answer is not needed any more: the async scope below gets a
+                                                 copy of every variable, so it would hold up to 1 MiB per waiting
+                                                 delivery. -->
+                                            <set-variable variableName="aforoAnswerText" value="#[null]"/>
                                             <choice>
                                                 <when expression="#[vars.aforoEvents.payload != null]">
                                                     <!-- Backlog bound: at most pending-max-entries calls' usage waiting.
@@ -1788,6 +1942,98 @@ var named = (if (sizeOf(gone) > MAX_NAMED) gone[0 to (MAX_NAMED - 1)] else gone)
                         <choice>
                             <when expression="#[vars.aforoAccess.outcome == 'allow']">
                                 <set-variable variableName="aforoEndMs" value="#[now() as Number {unit: 'milliseconds'}]"/>
+                                <!-- MCP tool outcome (3.4.0). An MCP tool reports its own failure
+                                     inside a 2xx, so the answer to a tools/call with an id is read
+                                     for the events script, when the mcp-answer script allows it.
+                                     It is read, never changed: nothing here sets the payload, and
+                                     with Mule's repeatable streams (the default) the read opens its
+                                     own cursor, so the client still gets every byte, as with the
+                                     request body above. The answer is read only when it declares a
+                                     length of at most 1 MiB: a chunked answer (a streamed SSE
+                                     answer among them) is not read, so it still streams. A failed
+                                     read is logged at WARN, at most once a minute, and the HTTP
+                                     status decides the outcome, as before. -->
+                                <set-variable variableName="aforoAnswerText" value="#[null]"/>
+                                <try>
+                                    <ee:transform>
+                                        <ee:variables>
+                                            <ee:set-variable variableName="aforoAnswer"><![CDATA[%dw 2.0
+// aforo-script: mcp-answer
+// Whether the API's answer to an MCP tools/call is read for the calls'
+// outcome (3.4.0, as Kong 2.8.5): see "MCP tool outcome" in the events
+// script. It is read only when all of these hold:
+//   - an MCP_SERVER POST with a tools/call that has an id (a call without
+//     one is a notification: nothing answers it); not an excluded path, a
+//     CORS preflight or an excluded status; the API did not fail
+//   - the answer is 2xx: any other status keeps its own outcome
+//   - it is not compressed (no Content-Encoding, or identity)
+//   - it declares its length (Content-Length, no Transfer-Encoding), at most
+//     1 MiB, as for the request body. A chunked answer, a streamed SSE
+//     answer among them, is not read: reading it here would hold the
+//     response until the stream ends, and Mule offers no way to read only
+//     the first 1 MiB of a stream.
+// "reason" says why a tool call's answer was not read (logged at DEBUG); it
+// is null when there was nothing to read.
+output application/java
+var MAX_ANSWER = 1048576
+var cfg = vars.aforoCfg
+var req = vars.aforoReq
+var plan = if (req.plan is Object) req.plan else {}
+fun header(hs, name) = do {
+  var all = valuesOf((if (hs is Object) hs else {}) filterObject ((v, k) -> (v != null) and (lower(k as String) == lower(name))))
+  var first = all[0]
+  var v = if (first is Array) first[0] else first
+  ---
+  if (v is String) trim(v) else if (v is Number) (v as String) else null
+}
+var status = if (attributes.statusCode is Number) attributes.statusCode else 0
+var answered = (cfg.productType == "MCP_SERVER") and (req.method == "POST") and (plan.tools == true)
+  and (not isEmpty((plan.calls default []) filter ((c) -> (c.id is String) or (c.id is Number))))
+var ce = header(attributes.headers, "content-encoding")
+var te = header(attributes.headers, "transfer-encoding")
+var cl = header(attributes.headers, "content-length")
+---
+if ((not answered) or (vars.aforoFlowFailed == true) or (status < 200) or (status > 299)
+    or (req.excluded == true) or (req.cors == true) or ((cfg.excludeStatusCodes default []) contains status))
+  {read: false, reason: null}
+else if ((ce != null) and (ce != "") and (lower(ce) != "identity")) {read: false, reason: "the answer is compressed (Content-Encoding)"}
+else if (te != null) {read: false, reason: "the answer has Transfer-Encoding and no declared length"}
+else if ((cl == null) or (not (cl matches /[0-9]{1,10}/))) {read: false, reason: "the answer has no usable Content-Length"}
+else if ((cl as Number) > MAX_ANSWER) {read: false, reason: "the answer is over 1 MiB"}
+else {read: true, reason: null}]]></ee:set-variable>
+                                        </ee:variables>
+                                    </ee:transform>
+                                    <choice>
+                                        <when expression="#[vars.aforoAnswer.read == true]">
+                                            <set-variable variableName="aforoAnswerText" value="#[output application/java --- (payload.^raw default '') as String {encoding: 'UTF-8'}]"/>
+                                        </when>
+                                        <when expression="#[vars.aforoAnswer.reason != null]">
+                                            <logger level="DEBUG" message="#['[aforo-metering] MCP tool answer not read (' ++ vars.aforoAnswer.reason ++ '); the HTTP status decides the outcome of its tool calls']"/>
+                                        </when>
+                                    </choice>
+                                    <error-handler>
+                                        <on-error-continue type="ANY" logException="false">
+                                            <set-variable variableName="aforoAnswerText" value="#[null]"/>
+                                            <set-variable variableName="aforoAnswerError" value="#[error.description default 'unknown error']"/>
+                                            <try>
+                                                <os:retrieve key="#['warn|mcp-answer']" objectStore="{{{policyId}}}-aforo-state" target="aforoWarnedAt">
+                                                    <os:default-value>#[0]</os:default-value>
+                                                </os:retrieve>
+                                                <choice>
+                                                    <when expression="#[(vars.aforoEndMs - (vars.aforoWarnedAt default 0)) >= 60000]">
+                                                        <logger level="WARN" message="#['[aforo-metering] could not read the MCP tool answer, so the HTTP status decides the outcome of its tool calls: ' ++ (vars.aforoAnswerError default 'unknown error') ++ '. Repeats suppressed for 60 s.']"/>
+                                                        <os:store key="#['warn|mcp-answer']" objectStore="{{{policyId}}}-aforo-state">
+                                                            <os:value>#[vars.aforoEndMs]</os:value>
+                                                        </os:store>
+                                                    </when>
+                                                </choice>
+                                                <error-handler>
+                                                    <on-error-continue type="ANY" logException="false"/>
+                                                </error-handler>
+                                            </try>
+                                        </on-error-continue>
+                                    </error-handler>
+                                </try>
                                 <ee:transform>
                                     <ee:variables>
                                         <ee:set-variable variableName="aforoEvents"><![CDATA[%dw 2.0
@@ -1807,6 +2053,9 @@ var named = (if (sizeOf(gone) > MAX_NAMED) gone[0 to (MAX_NAMED - 1)] else gone)
 // credential: each of a customer's agents is billed as itself.
 // A present but unusable identity header skips the event rather than billing
 // a different identity.
+// executionStatus comes from the HTTP status (status-outcomes first); an MCP
+// tool call whose 2xx answer was read takes the outcome of that answer (see
+// "MCP tool outcome" below).
 import * from dw::Crypto
 import toHex from dw::core::Binaries
 import charCode from dw::core::Strings
@@ -1875,6 +2124,55 @@ var skipReason =
   else if (metricHeader.bad != null) "unusable X-Aforo-Metric response header"
   else null
 
+// ── MCP tool outcome, from the API's JSON-RPC answer (3.4.0, as Kong 2.8.5) ──
+// An MCP tool reports its own failure inside an HTTP 2xx: a JSON-RPC error,
+// or a result with "isError": true. When the answer was read
+// (vars.aforoAnswerText, see the mcp-answer script), each tools/call with an
+// id takes the outcome of the answer with the same id, as Aforo's MCP SDKs
+// report it:
+//   error object with code -32001 (request timeout)   TIMEOUT
+//   any other error object                            ERROR
+//   result with "isError": true                       ERROR
+//   any other result                                  SUCCESS
+// Only on a 2xx. A call without an id, whose answer was not read, or that
+// has no answer with its id keeps the HTTP status outcome. The answer is one
+// JSON value (a message or a batch); with Content-Type text/event-stream it
+// is a stream of events, and the data lines of each event, joined with
+// newlines, are one JSON value. Anything that is not JSON is skipped. Ids
+// match by type and value: the string "1" is not the number 1. Of two
+// answers with the same id the last counts.
+var answerText = if ((vars.aforoAnswerText is String) and (status >= 200) and (status <= 299)) vars.aforoAnswerText else null
+fun jsonMessages(t) = do {
+  var v = dw::Runtime::try(() -> read(t, "application/json")).result
+  ---
+  if (v is Array) v else if (v is Object) [v] else []
+}
+var answerMessages =
+  if (answerText == null) []
+  else if (lower(header(attributes.headers, "content-type") default "") contains "text/event-stream")
+    flatten((answerText splitBy /\r?\n\r?\n/) map ((block) -> do {
+      var data = ((block splitBy /\r?\n/) filter ($ startsWith "data:")) map ($ replace /^data: ?/ with "")
+      ---
+      if (isEmpty(data)) [] else jsonMessages(data joinBy "\n")
+    }))
+  else jsonMessages(answerText)
+fun isTimeout(code) =
+  if (code is Number) (code == -32001)
+  else if (code is String) (dw::Runtime::try(() -> trim(code) as Number).result == -32001)
+  else false
+var answers = ((answerMessages filter ((m) -> (m is Object) and ((m.id is String) or (m.id is Number))))
+  map ((m) -> {
+    id: m.id,
+    outcome:
+      if (m.error is Object) (if (isTimeout(m.error.code)) "TIMEOUT" else "ERROR")
+      else if ((m.result is Object) and ((m.result.*isError default []) contains true)) "ERROR"
+      else if (m.result?) "SUCCESS"
+      else null
+  })) filter ($.outcome != null)
+fun toolOutcome(id) =
+  if (not ((id is String) or (id is Number))) null
+  else (answers filter ((a) -> ((a.id is String) == (id is String)) and (a.id == id)))[-1].outcome
+
 // ── MCP tool calls ──
 var mcpAgent = upstream("X-Aforo-Agent-Id", MAX.agentId)
 var mcpSessionHeader = upstream("X-Aforo-Session-Id", MAX.sessionId)
@@ -1897,6 +2195,7 @@ var toolEvents = if ((skipReason != null) or (not plan.tools) or (toolProblem !=
       ---
       if (t == "") "unknown" else t
     }
+    var outcome = toolOutcome(call.id)
     ---
     {
       productType: "MCP_SERVER",
@@ -1908,7 +2207,8 @@ var toolEvents = if ((skipReason != null) or (not plan.tools) or (toolProblem !=
       toolName: tool,
       agentId: mcpAgent.value default (keyAgent default customerId),
       (sessionId: mcpSession.value) if (mcpSession.value != null),
-      executionDurationMs: elapsed
+      executionDurationMs: elapsed,
+      (executionStatus: outcome) if (outcome != null)
     }
   })
 
@@ -1953,7 +2253,7 @@ var built = (toolEvents ++ plainEvents) map ((e) -> e ++ {
   httpMethod: if (sizeOf(req.method default "") > 16) req.method[0 to 15] else (req.method default ""),
   statusCode: status,
   responseTimeMs: elapsed,
-  (executionStatus: executionStatus) if (executionStatus != null),
+  (executionStatus: executionStatus) if ((executionStatus != null) and (e.executionStatus == null)),
   trace: req.trace,
   metadata: {
     gateway: "mulesoft",
@@ -1996,6 +2296,10 @@ var dropped = ((checked filter ($.problem != null)) map $.problem)
 }]]></ee:set-variable>
                                     </ee:variables>
                                 </ee:transform>
+                                <!-- The answer is not needed any more: the async scope below gets a
+                                     copy of every variable, so it would hold up to 1 MiB per waiting
+                                     delivery. -->
+                                <set-variable variableName="aforoAnswerText" value="#[null]"/>
                                 <choice>
                                     <when expression="#[vars.aforoEvents.payload != null]">
                                         <!-- Backlog bound: at most pending-max-entries calls' usage waiting.

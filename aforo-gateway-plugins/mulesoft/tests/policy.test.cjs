@@ -5,7 +5,7 @@
  * The billing logic (the DataWeave scripts) is executed by
  * dataweave.test.cjs with the DataWeave CLI. This file checks everything
  * around it that a Mule runtime would otherwise be needed for:
- *   1. the package: pom (mule-policy, 3.3.0 = VERSION, public repositories
+ *   1. the package: pom (mule-policy, 3.4.0 = VERSION, public repositories
  *      only), mule-artifact.json, the policy definition (every MC3 property,
  *      defaults, the secret marked sensitive)
  *   2. the template agrees with the definition: every property is read
@@ -70,7 +70,7 @@ const MC3 = [
 
 // ── 1. Package ───────────────────────────────────────────────────────
 const VERSION = read('VERSION').trim();
-eq('VERSION', VERSION, '3.3.0');
+eq('VERSION', VERSION, '3.4.0');
 check('pom packaging is mule-policy', pom.indexOf('<packaging>mule-policy</packaging>') !== -1);
 eq('pom artifactId/version',
     (pom.match(/<artifactId>aforo-metering<\/artifactId>\s*<version>([^<]+)<\/version>/) || [])[1], VERSION);
@@ -206,7 +206,12 @@ targetValues.forEach(function (tv, i) {
 check('the MCP request body read names its output type',
     template.indexOf('variableName="aforoRequestText" value="#[output application/java --- (payload.^raw') !== -1);
 // The body is read only when mcp-body says so: never on a chunked or undeclared length (G-w6 review).
-eq('the MCP body is read in exactly one place', count(template, 'payload.^raw'), 1);
+// The payload is read in three places: the MCP request body once, and the MCP tool's answer
+// once per METER BLOCK copy (3.4.0).
+eq('the payload is read in three places: the MCP request body, and the tool answer in each meter copy',
+    count(template, 'payload.^raw'), 3);
+eq('the MCP request body is read in exactly one place',
+    count(template, 'variableName="aforoRequestText" value="#[output application/java --- (payload.^raw'), 1);
 check('the MCP body read sits behind the mcp-body decision',
     template.indexOf('// aforo-script: mcp-body') !== -1 &&
     template.indexOf('// aforo-script: mcp-body') < template.indexOf('payload.^raw') &&
@@ -475,7 +480,57 @@ check('delivery is bounded: 16 at once, pending-max-entries waiting',
         count(template, 'idempotencyKey: "mcp:" ++ cfg.tenantId ++ ":" ++ requestId ++ ":" ++ ((i + 1) as String) ++ ":" ++ tool,') === 2);
 }
 check('the transient ingest error text matches the ingestor', template.indexOf('var TRANSIENT = "The event could not be stored"') !== -1);
-check('warnings are throttled to one a minute per kind', count(template, '>= 60000]">') === 7);
+check('warnings are throttled to one a minute per kind', count(template, '>= 60000]">') === 9);
+
+// ── 4c. The MCP tool answer (3.4.0) ──────────────────────────────────
+// An MCP tool that fails inside a 2xx is metered ERROR (as Kong 2.8.5). The answer is read
+// behind the mcp-answer decision only, in its own try, and the client's response is never
+// changed: nothing after execute-next sets the payload.
+{
+    const b = sync.blocks(template);
+    const copy = template.slice(b.s1, b.e1);
+    const READ = '<set-variable variableName="aforoAnswerText" value="#[output application/java --- (payload.^raw default \'\') as String {encoding: \'UTF-8\'}]"/>';
+    eq('the tool answer is read once per meter copy, as a UTF-8 String with its output type named', count(template, READ), 2);
+    const at = {
+        allow: copy.indexOf("<when expression=\"#[vars.aforoAccess.outcome == 'allow']\">"),
+        endMs: copy.indexOf('<set-variable variableName="aforoEndMs"'),
+        init: copy.indexOf('<set-variable variableName="aforoAnswerText" value="#[null]"/>'),
+        decide: copy.indexOf('// aforo-script: mcp-answer'),
+        when: copy.indexOf('<when expression="#[vars.aforoAnswer.read == true]">'),
+        read: copy.indexOf(READ),
+        events: copy.indexOf('// aforo-script: events'),
+        async: copy.indexOf('<async maxConcurrency="16">')
+    };
+    Object.keys(at).forEach(function (k) { check('meter copy has the answer step ' + k, at[k] !== -1); });
+    const steps = ['allow', 'endMs', 'init', 'decide', 'when', 'read', 'events', 'async'];
+    check('order: allowed call, end time, answer cleared, mcp-answer, read behind its decision, events, async',
+        steps.every(function (k, i) { return i === 0 || at[steps[i - 1]] < at[k]; }), steps.map(function (k) { return k + '@' + at[k]; }).join(' '));
+    check('the answer is read only right behind vars.aforoAnswer.read == true',
+        /<when expression="#\[vars\.aforoAnswer\.read == true\]">\s*<set-variable variableName="aforoAnswerText" value="#\[output application\/java --- \(payload\.\^raw/.test(copy));
+    {
+        const tryOpen = copy.lastIndexOf('<try>', at.decide);
+        const handler = copy.indexOf('<error-handler>', at.read);
+        const close = copy.indexOf('</try>', copy.indexOf('</error-handler>', copy.indexOf('could not read the MCP tool answer', handler)));
+        check('the decision and the read have their own try, opened right before the decision',
+            tryOpen > at.init && /^\s*<ee:transform>\s*<ee:variables>\s*<ee:set-variable variableName="aforoAnswer"><!\[CDATA\[%dw 2\.0\n\/\/ aforo-script: mcp-answer/.test(copy.slice(tryOpen + 5)));
+        check('a failed read continues: answer cleared, WARN at most once a minute, the call is still metered',
+            /<error-handler>\s*<on-error-continue type="ANY" logException="false">\s*<set-variable variableName="aforoAnswerText" value="#\[null\]"\/>/.test(copy.slice(handler)) &&
+            copy.indexOf("key=\"#['warn|mcp-answer']\"", handler) !== -1 &&
+            copy.indexOf('could not read the MCP tool answer, so the HTTP status decides the outcome of its tool calls', handler) !== -1 &&
+            close !== -1 && close < at.events);
+        check('an answer that is not read logs its reason at DEBUG only',
+            /<when expression="#\[vars\.aforoAnswer\.reason != null\]">\s*<logger level="DEBUG" message="#\['\[aforo-metering\] MCP tool answer not read \('/.test(copy));
+    }
+    check('the answer text is dropped after the events are built, before the async scope copies the variables',
+        /<\/ee:transform>\s*(?:<!--[\s\S]*?-->\s*)?<set-variable variableName="aforoAnswerText" value="#\[null\]"\/>\s*<choice>\s*<when expression="#\[vars\.aforoEvents\.payload != null\]">/.test(copy));
+    check('the events script reads the answer text, only on a 2xx',
+        count(template, 'var answerText = if ((vars.aforoAnswerText is String) and (status >= 200) and (status <= 299)) vars.aforoAnswerText else null') === 2);
+    check('mcp-answer caps the answer at 1 MiB, as the request body',
+        count(template, 'var MAX_ANSWER = 1048576') === 2 && template.indexOf('var MAX_BODY = 1048576') !== -1);
+    const after = stripComments(template.slice(next));
+    eq('nothing after execute-next sets the payload or the response (the client gets the API\'s answer unchanged)',
+        ['<ee:set-payload', '<set-payload', '<ee:message>', '<ee:set-attributes'].filter(function (t) { return after.indexOf(t) !== -1; }), []);
+}
 
 // ── 5. METER BLOCK copies ────────────────────────────────────────────
 {
@@ -500,6 +555,12 @@ check('warnings are throttled to one a minute per kind', count(template, '>= 600
     });
     check('README names the jar this version builds', readme.indexOf('aforo-metering-' + VERSION + '-mule-policy.jar') !== -1);
     check('CHANGELOG has the ' + VERSION + ' entry', read('CHANGELOG.md').indexOf('## [' + VERSION + ']') !== -1);
+    check('README explains the MCP tool outcome (isError, -32001, Content-Length)',
+        readme.indexOf('"isError": true') !== -1 && readme.indexOf('-32001') !== -1 && readme.indexOf('A failed MCP tool is metered `ERROR`') !== -1);
+    check('README no longer says JSON-RPC errors in MCP answers are not detected',
+        readme.indexOf('A JSON-RPC error inside a 2xx MCP answer is not detected') === -1);
+    check('USER_GUIDE.md explains the log line could not read the MCP tool answer',
+        guide.indexOf('could not read the MCP tool answer') !== -1 && template.indexOf('could not read the MCP tool answer') !== -1);
     check('the user guide says what a restart loses', /restart/i.test(guide) && guide.indexOf('pending-max-entries') !== -1);
     ['USAGE NOT DELIVERED', 'USAGE DROPPED after 3 put-backs', 'USAGE DROPPED: the pending store is full', 'USAGE MAY HAVE EXPIRED', 'USAGE LOST'].forEach(function (l) {
         check('USER_GUIDE.md explains the log line ' + l, guide.indexOf(l) !== -1);

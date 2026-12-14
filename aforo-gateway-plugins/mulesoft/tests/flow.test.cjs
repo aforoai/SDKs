@@ -20,6 +20,10 @@
  *
  * `delivery()` is a generator that yields before every store or HTTP step,
  * so a scenario can run two deliveries one step at a time, in any order.
+ *
+ * Section 8 (3.4.0) chains the scripts an MCP call goes through on its way
+ * to its events: request (the tool calls and their ids), mcp-answer (is the
+ * API's answer read?) and events (each call's outcome from that answer).
  */
 'use strict';
 
@@ -333,6 +337,95 @@ try {
         eq('cap: the first request holds exactly 500 events', w.requests[0].keys.length, 500);
         run(delivery(w, calls[10]));
         eq('cap: the entry that did not fit goes in the next request', w.requests.map(function (r) { return r.keys.length; }), [500, 50]);
+    }
+
+    // ── 8. MCP tool outcome (3.4.0): request body -> the API's answer -> events ──
+    // The METER BLOCK's steps for one MCP call: the request script plans the tool calls,
+    // mcp-answer decides whether the API's answer is read, the template reads it
+    // (payload.^raw as a UTF-8 String, restated here) only when it says so, and the events
+    // script gives each call its outcome. Each stage runs every scenario in one CLI call.
+    {
+        const CFG = {
+            endpoint: 'https://api.aforo.ai/v1/ingest/batch', apiKey: 'ak_test_policy', tenantId: '42', productId: 'prod-7',
+            introspectUrl: 'https://api.aforo.ai/api/v1/customer-keys/introspect', introspectTimeoutMs: 1500, keyHeader: 'x-api-key',
+            identityTtlS: 60, identityNegativeTtlS: 10, identityStaleTtlS: 900, identityFailOpen: false,
+            productType: 'MCP_SERVER', defaultMetric: '', metricRules: [], quantityHeader: 'X-Aforo-Quantity', agentId: '',
+            traceIdHeader: 'X-Aforo-Trace-Id', statusOutcomes: {}, excludePaths: ['/health', '/ready', '/metrics'],
+            excludeStatusCodes: [401, 403, 429], quotaEnabled: false, quotaUrl: 'https://api.aforo.ai/api/v1/quota/check',
+            quotaTimeoutMs: 1500, quotaFailOpen: true, quotaCacheTtlMs: 1000, pendingMaxEntries: 10000, pendingTtlS: 900,
+            problems: [], warnings: []
+        };
+        function call(id, name) { return { jsonrpc: '2.0', id: id, method: 'tools/call', params: { name: name, arguments: {} } }; }
+        const BATCH = JSON.stringify([call(1, 'send_sms'), { jsonrpc: '2.0', id: 9, method: 'tools/list' }, call(2, 'lookup')]);
+        const ANSWER = JSON.stringify([
+            { jsonrpc: '2.0', id: 2, result: { content: [{ type: 'text', text: 'no such number' }], isError: true } },
+            { jsonrpc: '2.0', id: 9, result: { tools: [] } },
+            { jsonrpc: '2.0', id: 1, result: { content: [{ type: 'text', text: 'sent' }] } }
+        ]);
+        const len = function (t) { return String(Buffer.byteLength(t, 'utf8')); };
+        const json = function (body, extra) { return Object.assign({ 'content-type': 'application/json', 'content-length': len(body) }, extra || {}); };
+        const SSE = 'event: message\ndata: {"jsonrpc":"2.0","method":"notifications/progress","params":{"progress":1}}\n\n' +
+            'event: message\ndata: {"jsonrpc":"2.0","id":1,"error":{"code":-32001,"message":"Request timed out"}}\n\n';
+        const FAIL_C7 = '{"jsonrpc":"2.0","id":"c-7","error":{"code":-32602,"message":"bad"}}';
+        const OK_500 = '{"jsonrpc":"2.0","id":1,"result":{"isError":false}}';
+        const ERR_1 = '{"jsonrpc":"2.0","id":1,"result":{"isError":true}}';
+        const ONE = JSON.stringify(call(1, 'send_sms'));
+        const scenarios = [
+            { name: 'batch of two tools/calls, the second fails inside a 200', body: BATCH, status: 200, answer: ANSWER, headers: json(ANSWER),
+                read: true, outcomes: ['SUCCESS', 'ERROR'], tools: ['send_sms', 'lookup'] },
+            { name: 'the same answer, chunked (how SSE streams): not read, the HTTP status decides', body: BATCH, status: 200, answer: ANSWER,
+                headers: { 'content-type': 'application/json', 'transfer-encoding': 'chunked' }, read: false, outcomes: ['SUCCESS', 'SUCCESS'] },
+            { name: 'the same answer, declared over 1 MiB: not read', body: BATCH, status: 200, answer: ANSWER,
+                headers: json(ANSWER, { 'content-length': '1048577' }), read: false, outcomes: ['SUCCESS', 'SUCCESS'] },
+            { name: 'the same answer, gzip: not read', body: BATCH, status: 200, answer: ANSWER,
+                headers: json(ANSWER, { 'content-encoding': 'gzip' }), read: false, outcomes: ['SUCCESS', 'SUCCESS'] },
+            { name: 'an SSE answer with a declared length: a progress event, then a timeout', body: ONE, status: 200,
+                answer: SSE, headers: { 'content-type': 'text/event-stream', 'content-length': len(SSE) }, read: true, outcomes: ['TIMEOUT'] },
+            { name: 'HTTP 500 stays ERROR: the answer is not read', body: ONE, status: 500, answer: OK_500, headers: json(OK_500),
+                read: false, outcomes: ['ERROR'] },
+            { name: 'a tools/call without an id (notification): not read',
+                body: JSON.stringify({ jsonrpc: '2.0', method: 'tools/call', params: { name: 'send_sms' } }),
+                status: 202, answer: '', headers: { 'content-length': '0' }, read: false, outcomes: ['SUCCESS'] },
+            { name: 'a string id is matched', body: JSON.stringify(call('c-7', 'send_sms')), status: 200, answer: FAIL_C7, headers: json(FAIL_C7),
+                read: true, outcomes: ['ERROR'] },
+            { name: 'a request body that was not read (chunked): one tools/call, no id, answer not read', body: null, status: 200,
+                answer: ANSWER, headers: json(ANSWER), read: false, outcomes: ['SUCCESS'], tools: ['unknown'] },
+            { name: 'a non-MCP product: the answer is never read', product: 'API', body: ONE, status: 200, answer: ERR_1, headers: json(ERR_1),
+                read: false, outcomes: ['SUCCESS'] }
+        ];
+        const stage = function (name, cases) {
+            const out = runCases(name, cases);
+            out.forEach(function (r, i) { if (!r.ok) throw new Error('script ' + name + ' failed for "' + scenarios[i].name + '": ' + r.error); });
+            return out.map(function (r) { return r.result; });
+        };
+        const cfgOf = function (s) { return Object.assign({}, CFG, { productType: s.product || 'MCP_SERVER' }); };
+        const reqs = stage('request', scenarios.map(function (s, i) {
+            const headers = { 'x-api-key': 'customer-key' };
+            if (s.body !== null) headers['content-length'] = len(s.body);
+            return { vars: { aforoCfg: cfgOf(s), aforoRequestId: 'req-' + i, aforoStartMs: 1792653973000, aforoRequestText: s.body },
+                attributes: { method: 'POST', requestPath: '/mcp', headers: headers }, payload: null };
+        }));
+        const decisions = stage('mcp-answer', scenarios.map(function (s, i) {
+            return { vars: { aforoCfg: cfgOf(s), aforoReq: reqs[i], aforoFlowFailed: false },
+                attributes: { statusCode: s.status, headers: s.headers }, payload: null };
+        }));
+        const built = stage('events', scenarios.map(function (s, i) {
+            return { vars: { aforoCfg: cfgOf(s), aforoReq: reqs[i], aforoFlowFailed: false, aforoEndMs: 1792653973125,
+                aforoAccess: { outcome: 'allow', identity: { customerId: 'cust-1', keyId: 'key-1' } },
+                // The template's read: the raw answer, only when mcp-answer said so.
+                aforoAnswerText: decisions[i].read === true ? s.answer : null },
+                attributes: { statusCode: s.status, headers: s.headers }, payload: null };
+        }));
+        scenarios.forEach(function (s, i) {
+            const label = 'MCP tool outcome flow: ' + s.name;
+            eq(label + ': answer read', decisions[i].read, s.read);
+            eq(label + ': executionStatus per call', built[i].events.map(function (e) { return e.executionStatus; }), s.outcomes);
+            eq(label + ': statusCode stays the HTTP status', built[i].events.map(function (e) { return e.statusCode; }),
+                s.outcomes.map(function () { return s.status; }));
+            if (s.tools) eq(label + ': tools', built[i].events.map(function (e) { return e.toolName; }), s.tools);
+            eq(label + ': the events stored for delivery carry the same outcomes',
+                JSON.parse(built[i].payload).events.map(function (e) { return e.executionStatus; }), s.outcomes);
+        });
     }
 } catch (e) {
     if (e.noCli) {

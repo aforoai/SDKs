@@ -4,6 +4,20 @@ Format follows [Keep a Changelog](https://keepachangelog.com); versioning follow
 
 ## [Unreleased]
 
+## [3.4.0] — 2026-12-10
+
+A failed MCP tool call was billed as a success. Configuration properties unchanged (no new property; the policy asset id stays `aforo-metering`). Same behaviour as Kong 2.8.5 (plugins #37) and Azure APIM 2.7.0 (plugins #47). Not yet verified on a live Anypoint org.
+
+### Fixed
+- **A failed MCP tool is metered `ERROR`, not `SUCCESS` (MCP_SERVER).** An MCP tool reports its own failure inside an HTTP 200: a JSON-RPC `error` object, or a `result` with `"isError": true`. The policy took `executionStatus` from the HTTP status only, so such a call was `SUCCESS`: the buyer paid for a tool that failed, and `OUTCOME_BASED` weights or a SUCCESS-only metric filter could not leave it out. The policy now reads the API's answer to a POST that carries a `tools/call` with an `id` and gives each such call the outcome Aforo's MCP SDKs report: `error` with code `-32001` → `TIMEOUT`, any other `error` object → `ERROR`, `result.isError: true` → `ERROR`, any other `result` → `SUCCESS`. A JSON answer (one message or a batch) and a `text/event-stream` answer (each event's `data:` lines are one JSON value) are read; in a batch each call is matched to its answer by `id` (the string `"1"` is not the number `1`). `statusCode` stays the HTTP status.
+- The answer is read only when it is 2xx, not compressed (no `Content-Encoding`, or `identity`) and declares its length (`Content-Length`, no `Transfer-Encoding`) of at most 1 MiB, the same cap as the request body. It is read, never changed: nothing after `execute-next` sets the payload, and with Mule's repeatable streams the read opens its own cursor. Every other case keeps the HTTP status outcome, as before: a call without an `id` (a notification), a non-2xx answer, a compressed, chunked or larger answer, an answer that is not JSON or SSE, or one without the call's `id`. A failed read logs `could not read the MCP tool answer` at WARN, at most once a minute; a skipped answer logs its reason at DEBUG. When a call's answer is found it decides the outcome, as on Kong; `status-outcomes` applies to the other calls.
+- New DataWeave script `mcp-answer` (whether the answer is read); the `events` script maps the answer to each tool call. The answer text is dropped before the async delivery, so waiting deliveries do not hold it.
+
+### Known limits
+- A chunked answer is not read, and most MCP servers stream SSE answers chunked: such a tool call keeps the HTTP status outcome (`SUCCESS` on a 200). Reading it in the policy would hold the response until the stream ends, and Mule gives DataWeave no way to read only the first 1 MiB of a stream. Kong 2.8.5 reads chunked and SSE answers as they pass.
+- This closes the 3.0.0 known difference "no JSON-RPC error detection in MCP answers" for answers that declare their length.
+- Tests: `policy.test.cjs` structure checks, DataWeave scripts and `flow.test.cjs` scenarios; counts are in the pull request. Nothing was run on a Mule runtime: that the response payload is a repeatable stream after `execute-next` and that the response attributes carry the API's `Content-Length` are what a live run must confirm (`tests/policy-contract.md` rows 23c-23h).
+
 ## [3.3.0] — 2026-12-03
 
 Closes the two "partly" rows of the 2026-12-02 gateway × product-type check: AI_AGENT counted every agent of a customer under one id, and on MCP_SERVER a request body the policy could not read as JSON-RPC reached the API unbilled. Configuration properties unchanged. Not yet verified on a live Anypoint org.
