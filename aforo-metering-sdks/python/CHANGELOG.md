@@ -2,6 +2,12 @@
 
 All notable changes to `aforo-metering` are documented here. This project follows [Keep a Changelog](https://keepachangelog.com) and [Semantic Versioning](https://semver.org).
 
+## [2.2.0] - 2026-12-11
+
+### Added
+- **`aforo.llm`: token usage from LLM calls, streams included.** `AforoLlmMeter.wrap_openai` (`chat.completions.create`, `responses.create`), `wrap_anthropic` (`messages.create`, `beta.messages.create`) and `wrap_gemini` (`models.generate_content` / `generate_content_stream`, also on `client.aio.models`) instrument a sync or async client in place. Each provider response sends one compound event to `/api/v1/ingest/compound/batch` with disjoint counts by token type (INPUT, OUTPUT, CACHE_READ, CACHE_WRITE, REASONING), `model`, `provider` and `productType` (default `API`). The caller gets the SDK's own objects, stream chunks and errors; a failure inside metering is counted and logged, never raised. Streams cut early are sent with estimated counts and `metadata.tokens_estimated`. The provider's response id keys the event only for the providers' own API hosts (plus `trusted_response_id_hosts`); answers from other OpenAI-compatible servers, which may reuse ids, get a new correlation id per call. Background Responses (`queued`, `in_progress`) send nothing. A stream dropped unfinished is queued from its finalizer and sent from an ordinary thread (never inside the garbage collector). Rules: `contract/LLM-USAGE-SPEC.md`. Tested against openai 3.66.0, anthropic 2.20.0 and google-genai 3.9.0, which are not dependencies.
+- Transport core: `result_format="compound"` reads the compound batch answer (`results[i]` per event; retryable resent, the rest rejected) and caps batches at 500. Default `"batch"` unchanged.
+
 ## [2.1.1] - 2026-11-09
 
 ### Fixed

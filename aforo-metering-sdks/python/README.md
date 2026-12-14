@@ -2,7 +2,7 @@
 
 Track API usage events from any Python service and let Aforo handle buffering, batching, and retry — plus drop-in middleware for FastAPI, Django, and Flask that meters every request without touching your handlers.
 
-**Version:** 2.1.1 · Apache-2.0 · [Changelog](CHANGELOG.md) · [User guide](USER_GUIDE.md)
+**Version:** 2.2.0 · Apache-2.0 · [Changelog](CHANGELOG.md) · [User guide](USER_GUIDE.md)
 
 ## Install
 
@@ -140,6 +140,46 @@ AFORO_PRODUCT_TYPE = "API"
 ```
 
 `MiddlewareOptions` adds `customer_resolver`, `trust_customer_header`, `product_type`, `metric_name`, `quantity`, `metadata` (callables or constants), plus `exclude_paths`, `exclude_status_codes` and `allow_insecure_http`. Each middleware exposes its client as `.client` (for `flush()`, `shutdown()`, `dropped_count`). See the [user guide](USER_GUIDE.md#configuration-reference) for the full table.
+
+## LLM token usage (OpenAI, Anthropic, Gemini)
+
+`aforo.llm` meters an OpenAI, Anthropic or Gemini client so every call sends one usage event with its tokens counted by type: input, output, cache read, cache write and reasoning. Streams are metered too, including streams the caller stops early. Your code gets exactly what the client returned before: the same objects, the same stream chunks in the same order, and the same errors.
+
+```python
+import os
+from openai import OpenAI
+from aforo.llm import AforoLlmMeter, aforo_context, customer_from_context
+
+meter = AforoLlmMeter(api_key=os.environ["AFORO_API_KEY"], base_url="https://api.aforo.ai")
+client = meter.wrap_openai(OpenAI(), customer=customer_from_context)
+
+# Per request: who the usage is billed to (and, optionally, your agent / session / trace ids).
+with aforo_context(customer_id=account.id, session_id=conversation.id):
+    for chunk in client.chat.completions.create(model="gpt-4.1", messages=messages, stream=True):
+        send(chunk)
+
+meter.shutdown()  # also runs at interpreter exit
+```
+
+| Method | Metered calls |
+|---|---|
+| `meter.wrap_openai(client, ...)` (`OpenAI` or `AsyncOpenAI`) | `chat.completions.create`, `responses.create`, streamed or not |
+| `meter.wrap_anthropic(client, ...)` (`Anthropic` or `AsyncAnthropic`) | `messages.create`, `beta.messages.create` |
+| `meter.wrap_gemini(client, ...)` (`google.genai.Client`) | `models.generate_content`, `models.generate_content_stream`, and the same on `client.aio.models` |
+
+- **The client is instrumented in place** and returned: it is the same object and type. Only the metered methods are replaced, on that instance. Clients it makes with `copy()` / `with_options()` are metered too. Wrapping the same client twice raises `ValueError`.
+- **`customer=` is required:** a fixed id, a function of the call, or `customer_from_context`. A call with no customer still runs; its event is dropped as `invalid` (see `on_drop`).
+- **`product_type` defaults to `"API"`.** The ingestor needs a product type on every event and checks its required fields. To bill under an AI Agent product, pass `product_type="AI_AGENT"` and give an agent id and a session id (`aforo_context(customer_id=..., agent_id=..., session_id=...)`, or the `agent_id=` / `session_id=` wrap options): the ingestor refuses AI_AGENT events without them.
+- **Event:** one compound event per provider response, sent to `/api/v1/ingest/compound/batch`, with one measurement per token type above zero and `model` / `provider` at the top level. Default billable units: `Agent Input Tokens`, `Agent Output Tokens`, `Agent Cache Read Tokens`, `Agent Cache Write Tokens`, `Agent Reasoning Tokens`; change them with `metric_names=`.
+- **No double counting:** cached and reasoning tokens are taken out of the input and output counts that contain them. Mapping table: [`contract/LLM-USAGE-SPEC.md`](../contract/LLM-USAGE-SPEC.md).
+- **OpenAI streams:** usage arrives only when the request asks for it. The wrapper adds `stream_options={"include_usage": True}` when you did not set it, and hides the extra usage chunk (and the `usage=None` field) from your loop. `inject_stream_usage=False` turns this off.
+- **Streams that end early** (`break` and then `close()` or dropping the stream, an exception, a cancelled task, a stream never read): the event has what the provider reported plus an estimate of the rest, `ceil(characters / 4)`, marked `metadata["tokens_estimated"] = True` with the reason (`aborted`, `error`, `abandoned`, `no_usage`). A stream dropped without `close()` is sent when the garbage collector collects it (within `flush_interval`, or at the next call, `flush()` or `shutdown()`). Pass `estimate_tokens=` to use your own tokenizer. Reported counts are never replaced.
+- **Same response, one event:** when the client talks to the provider's own API (`api.openai.com`, Azure OpenAI, `api.anthropic.com`, the Gemini and Vertex AI hosts), the correlation id is derived from the provider's response id, so a resend never bills twice. Other OpenAI-compatible servers may reuse response ids (older Ollama versions did), which would make the ingestor drop later calls as duplicates, so their calls get a new id each. To key a host you trust by its response ids, pass `trusted_response_id_hosts=["llm.internal.example"]` to `AforoLlmMeter` (`*` followed by a suffix, such as `*.internal.example`, matches any longer host ending with it). The host comes from the client's base URL when you wrap it.
+- **Background responses:** an OpenAI Responses call with `background=True` returns `queued` or `in_progress` and sends nothing; the provider bills it when it completes. Fetching the finished response later is not metered.
+- **Privacy:** prompt and completion text never leave the process; only counts, model, provider and ids are sent.
+- **Not metered:** `with_raw_response` / `with_streaming_response`, a background Responses call (see above), helpers that do not go through `create` (`messages.stream()`, `chat.completions.parse()`, `beta.chat.completions.stream()`), and Gemini's automatic function calling beyond the last request.
+
+The provider SDKs are not dependencies of this package. Run a fake streamed call end to end against the mock ingestor with `python examples/llm_usage/stream_to_mock_ingestor.py` (needs `openai` and `node`).
 
 ## Walk me through it
 

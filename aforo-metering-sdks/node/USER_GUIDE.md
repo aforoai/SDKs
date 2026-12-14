@@ -1,6 +1,6 @@
 # @aforoai/metering — User Guide
 
-**Version:** 2.1.1 · **Updated:** 2026-10-26 · **Audience:** Node/TypeScript engineers wiring usage metering into an API or service.
+**Version:** 2.2.0 · **Updated:** 2026-12-11 · **Audience:** Node/TypeScript engineers wiring usage metering into an API or service.
 
 ## What you'll build
 
@@ -21,9 +21,9 @@ Install `2.0.0` or later. `1.0.0` on npm was built from an older copy of this co
 git clone https://github.com/aforoai/SDKs.git
 cd SDKs/aforo-metering-sdks/node
 npm install && npm run build
-npm pack            # -> aforo-metering-2.1.1.tgz
+npm pack            # -> aforo-metering-2.2.0.tgz
 cd /path/to/your-app
-npm i /path/to/SDKs/aforo-metering-sdks/node/aforo-metering-2.1.1.tgz
+npm i /path/to/SDKs/aforo-metering-sdks/node/aforo-metering-2.2.0.tgz
 ```
 
 ## Step 2 — Create the client once
@@ -111,6 +111,41 @@ In the Aforo console, open **Ingestion → Recent Events** and filter by your `c
 
 > **Idempotency keys.** If you don't pass `idempotencyKey`, the SDK mints a fresh random UUID v4 for each event, so two genuinely distinct events are never confused — even when they share customer, metric, quantity and timestamp. (It used to derive the key by hashing those four fields, which made same-millisecond events collide and silently dropped the second one.) The key is minted once, when `track()` enqueues the event, and never changes, so a retried batch is still deduplicated. **If you want dedup — e.g. an at-least-once pipeline replaying the same logical event — pass your own `idempotencyKey`;** that value is sent verbatim and is the only thing the ingestor dedupes on.
 
+## Step 7 — Meter LLM calls (optional)
+
+If your product calls OpenAI, Anthropic or Gemini, wrap the client once and every call is billed by token type, streams included.
+
+1. Create one meter for the process:
+
+   ```ts
+   import { AforoLlmMeter, customerFromContext, withAforoContext } from '@aforoai/metering/llm';
+   const meter = new AforoLlmMeter({ apiKey: process.env.AFORO_API_KEY!, baseUrl: 'https://api.aforo.ai', productType: 'AI_AGENT' });
+   ```
+
+   `productType` defaults to `API`. With `AI_AGENT`, every call also needs an agent id and a session id (step 3); the ingestor refuses AI_AGENT events without them.
+
+2. Wrap the client you already have. The wrapped client is still an `OpenAI` (or `Anthropic`, or `GoogleGenAI`) instance:
+
+   ```ts
+   const openai = meter.wrapOpenAI(new OpenAI(), { customer: customerFromContext });
+   ```
+
+3. Say who each request is for. Set the context around the work for one customer; every wrapped call inside it reads it:
+
+   ```ts
+   app.post('/chat', (req, res) =>
+     withAforoContext({ customerId: req.user.accountId, agentId: agent.id, sessionId: req.body.conversationId }, () => handleChat(req, res)),
+   );
+   ```
+
+4. In your shutdown path, call `await meter.shutdown()`. It sends the usage of streams still open (marked `abandoned`) and drains the queue.
+
+5. Check it landed: in the Aforo console, **Ingestion → Recent Events**, filter by the customer. One call shows one row per token type, each with the model and provider.
+
+> **Billable units.** The events use `Agent Input Tokens`, `Agent Output Tokens`, `Agent Cache Read Tokens`, `Agent Cache Write Tokens` and `Agent Reasoning Tokens`, the token units an AI Agent product is seeded with. If your catalog uses other names, pass `metricNames: { INPUT: 'My Input Tokens', … }`.
+
+> **Estimated counts.** A stream your code stops early, or one cut by a network error, still bills: the counts the provider reported, plus `ceil(characters / 4)` for the rest, with `metadata.tokens_estimated: true` and the reason. Filter on that field to find them. To estimate with your own tokenizer, pass `estimateTokens: (text, { kind, model }) => count`.
+
 ## Configuration reference
 
 See the full `AforoOptions` and `TrackEvent` tables in the [README](README.md#configuration). The fields that most affect behavior: `productType` ("API"; override per event with `track({ productType })`), `flushCount` (500, capped at 1000), `flushInterval` (5000 ms), `maxQueueSize` (10000, oldest-dropped on overflow), `maxRetries` (3), `timeout` (10000 ms).
@@ -128,6 +163,12 @@ See the full `AforoOptions` and `TrackEvent` tables in the [README](README.md#co
 | Events accepted but don't bill | `metricName` isn't mapped to a rate plan | Map the metric (billable unit) to a rate plan in the console. |
 | `overflow` WARN, `droppedCount` rising | The queue filled (`maxQueueSize`), usually during an outage | Raise `maxQueueSize`, or lower `flushInterval`/`flushCount` to drain faster. |
 | `Dropped … — invalid` WARN | The event failed a client-side check (the WARN names the field) | Fix the value at the call site; use `onDrop` (reason `'invalid'`) to capture the event. |
+| LLM calls work but no token events appear, `invalid` drops | The wrapper's `customer` resolved to nothing (no `withAforoContext` around the call) | Wrap the request in `withAforoContext({ customerId })`, or pass a `customer` function. |
+| Token events dropped as `rejected`: `agent_id is required for AI_AGENT events` | `productType: 'AI_AGENT'` without an agent or session id | Pass `agentId` and `sessionId` (context or wrap options), or use the default `API` product type. |
+| `LLM usage metering failed (…)` WARN | A resolver, estimator or mapping threw | The provider call was not affected; fix what the WARN names. `meter.stats.meteringErrors` counts them. |
+| Token events carry `tokens_estimated` | The stream ended before the provider's last usage report (early `break`, abort, error), or an OpenAI stream ran with `include_usage: false` | Expected. Let streams finish, or keep `injectStreamUsage` on. |
+| An OpenAI-compatible server's calls each get a different correlation id | Only the providers' own API hosts are trusted to send unique response ids; other servers may reuse them | Expected: every call is billed once. If your server's ids are unique, add its host with `trustedResponseIdHosts`. |
+| A `background: true` Responses call sends no event | It returned `queued` / `in_progress`; nothing is billed yet | Expected. Fetching the finished response later is not metered. |
 | `Dropped N event(s) — rejected` WARN | The ingestor refused the batch or some of its events; the WARN carries the server's message | Fix what the message names (unknown metric, missing `productType`, bad key). |
 
 ## What this guide does NOT cover

@@ -1,6 +1,6 @@
 # aforo-metering — User Guide
 
-**Version:** 2.1.1 · **Updated:** 2026-11-09 · **Audience:** Python backend engineers wiring usage metering into an existing service.
+**Version:** 2.2.0 · **Updated:** 2026-12-11 · **Audience:** Python backend engineers wiring usage metering into an existing service.
 
 ## What you'll build
 
@@ -135,6 +135,42 @@ Each request event carries top-level `productType`, `endpointPath` (path without
 
 > ⚠ Default `exclude_paths` skip health/metrics/docs routes (`/health`, `/ready`, `/metrics`, `/favicon.ico`, plus `/openapi.json` and `/docs` on FastAPI, `/admin` and `/static` on Django, `/static` on Flask). Each entry covers the path and everything below it on a path-segment boundary (`/health/db`, never `/healthcare`). Override `exclude_paths` to change this; `[]` meters every path. A request whose handler raises is metered with `statusCode` 500.
 
+## Step 8 (optional) — Meter LLM calls
+
+If your service calls OpenAI, Anthropic or Gemini, instrument the client once and every call is billed by token type, streams included.
+
+1. Create one meter for the process:
+
+   ```python
+   from aforo.llm import AforoLlmMeter, aforo_context, customer_from_context
+   meter = AforoLlmMeter(api_key=os.environ["AFORO_API_KEY"], base_url="https://api.aforo.ai", product_type="AI_AGENT")
+   ```
+
+   `product_type` defaults to `"API"`. With `"AI_AGENT"`, every call also needs an agent id and a session id (step 3); the ingestor refuses AI_AGENT events without them.
+
+2. Instrument the client you already have. It stays the same object:
+
+   ```python
+   client = meter.wrap_openai(OpenAI(), customer=customer_from_context)
+   ```
+
+3. Say who each request is for. Set the context around the work for one customer; every metered call inside it reads it (each thread and asyncio task has its own):
+
+   ```python
+   with aforo_context(customer_id=request.user.account_id, agent_id=agent.id, session_id=conversation_id):
+       handle_chat(request)
+   ```
+
+4. Your shutdown path already calls `client.shutdown()` (Step 6); also call `meter.shutdown()`. It sends the usage of streams still open (marked `abandoned`) and drains the queue. It runs at interpreter exit too.
+
+5. Check it landed: in the Aforo console, **Ingestion → Recent Events**, filter by the customer. One call shows one row per token type, each with the model and provider.
+
+> **Billable units.** The events use `Agent Input Tokens`, `Agent Output Tokens`, `Agent Cache Read Tokens`, `Agent Cache Write Tokens` and `Agent Reasoning Tokens`. If your catalog uses other names, pass `metric_names={"INPUT": "My Input Tokens", ...}`.
+
+> **Estimated counts.** A stream your code stops early, or one cut by an error, still bills: what the provider reported, plus `ceil(characters / 4)` for the rest, with `metadata["tokens_estimated"] = True` and the reason. To estimate with your own tokenizer, pass `estimate_tokens=lambda text, kind, provider, model: count`.
+
+> **Self-hosted or proxy servers.** Calls to a server other than the provider's own API (an OpenAI-compatible server such as Ollama, vLLM or a proxy) each get a new correlation id, because such servers may reuse response ids and the ingestor would drop the repeats as duplicates. Every call is still billed once. If your server's response ids are unique, pass `trusted_response_id_hosts=["llm.internal.example"]` to `AforoLlmMeter`.
+
 ## Configuration reference
 
 `AforoClient` / `AforoOptions`:
@@ -194,6 +230,9 @@ Each heartbeat has `quantity: 1` (never billed — the ingestor intercepts heart
 | `ValueError: base_url must use https://` | Plain `http://` to a remote host. | Use `https://`, or pass `allow_insecure_http=True` for a trusted internal network. |
 | `client.dropped_count` rises, WARN "Invalid event not sent" | `track()` got a blank `customer_id` / `metric_name`, `quantity <= 0`, or a field over the ingestor's limit. | Read the WARN (it names the field and limit) or log the events your `on_drop` hook receives with reason `"invalid"`; fix the call site. |
 | `FlushResult.failed > 0` on a `202` | The ingestor rejected individual events (unknown metric, …); each `errors[].message` is logged. | Fix the event source. Those events are passed to `on_drop` with reason `"rejected"`. |
+| LLM calls work but no token events, `on_drop` reason `invalid` | The `customer=` resolver returned nothing (no `aforo_context` around the call). | Wrap the request in `aforo_context(customer_id=...)`, or pass a `customer=` function. |
+| Token events dropped as `rejected`: `agent_id is required for AI_AGENT events` | `product_type="AI_AGENT"` without an agent or session id. | Pass `agent_id` / `session_id` (context or wrap options), or keep the default `"API"`. |
+| WARN `LLM usage metering failed (...)` | A resolver, estimator or mapping raised. | The provider call was not affected; fix what the WARN names. `meter.stats.metering_errors` counts them. |
 | `on_drop` gets reason `overflow` | The queue hit `max_queue_size` — usually a long ingest outage. | Raise `max_queue_size`, and persist what `on_drop` receives so you can replay it. |
 
 ## What this guide does NOT cover

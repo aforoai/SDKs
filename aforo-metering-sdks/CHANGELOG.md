@@ -5,6 +5,33 @@ released by git tag; their in-code `sdkVersion` constant is bumped here so
 events report the right version. Publishing is a DevOps step — merging to
 `main` does not release anything.
 
+## 2026-12-11 (LLM usage capture: Node and Python)
+
+`@aforoai/metering` 2.1.1 → 2.2.0, `aforo-metering` 2.1.1 → 2.2.0. New, and
+nothing else changes behaviour:
+
+- **`@aforoai/metering/llm` and `aforo.llm`** meter OpenAI (Chat Completions,
+  Responses), Anthropic (Messages) and Gemini (generateContent) clients. One
+  compound event per provider response to `/api/v1/ingest/compound/batch`,
+  with disjoint counts by token type (INPUT, OUTPUT, CACHE_READ, CACHE_WRITE,
+  REASONING), `model`, `provider` and `productType` (default `API`). Streams
+  included; streams cut early are sent with estimated counts flagged
+  `metadata.tokens_estimated`. The caller gets exactly what the provider SDK
+  returns. Rules: [`contract/LLM-USAGE-SPEC.md`](contract/LLM-USAGE-SPEC.md),
+  test data: `contract/llm-fixtures/`.
+- **Transport cores (Node, Python):** opt-in `resultFormat: 'compound'` /
+  `result_format="compound"` reads the compound batch answer (`results[i]` per
+  event) and caps batches at 500. Synced to every variant with
+  `scripts/sync-transport.sh`; the default `batch` format is unchanged.
+- **Contract:** compound event, measurement and batch schemas in
+  `contract/ingest-contract.json`, checked against usage-ingestor by
+  `contract/verify-ingestor.mjs`.
+- **Mock ingestor:** `/api/v1/ingest/compound` and `/compound/batch`, with the
+  decomposer's measurement keys and, as the ingestor's production profile
+  does, a per-event refusal of an event with no `productType` or missing that
+  type's required fields.
+- Go and Java: not yet (see the spec's "Not captured" section).
+
 ## 2026-12-06 (token dimensions: agent SDKs)
 
 `@aforoai/agent-metering` 2.1.1 → 2.2.0, `aforo-agent-metering` 1.1.1 → 1.2.0.

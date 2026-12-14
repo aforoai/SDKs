@@ -9,9 +9,10 @@
       "IngestUsageEventRequest": "dto/IngestUsageEventRequest.java (required: customerId @NotBlank @Size(max=64) L40-41, metricName @NotBlank @Size(max=255) L46-47, quantity @NotNull @Positive @Digits(14,6) L52-59, occurredAt @NotNull L65, idempotencyKey @NotBlank @Size(max=255) L70-71; every optional String field's @Size is in schemas.ingestEvent)",
       "IngestBatchRequest": "dto/IngestBatchRequest.java (events @NotEmpty L27 @Size(max=1000) L28 @Valid)",
       "ApigeeEventRequest": "dto/ApigeeEventRequest.java (required: eventType @NotBlank L40, metricKey @NotBlank L45, value @NotNull L50, idempotencyKey @NotBlank — required since 2026-07-05 producer-edge audit #15, customerId @NotBlank @Size(max=64) — required since f37c1db)",
-      "CompoundUsageEventRequest": "dto/CompoundUsageEventRequest.java (required: correlationId @NotNull UUID-TYPED L46-49, customerId @NotBlank L51, occurredAt @NotNull L57, measurements @NotEmpty @Size(max=50) L71-72)",
-      "MetricMeasurement": "dto/MetricMeasurement.java (required: metricName @NotBlank L32, quantity @NotNull @Positive L38-39)",
-      "BatchCompoundUsageEventRequest": "dto/BatchCompoundUsageEventRequest.java (events @NotEmpty @Size(max=500))"
+      "CompoundUsageEventRequest": "dto/CompoundUsageEventRequest.java (required: correlationId @NotNull UUID-TYPED, customerId @NotBlank @Size(max=64), occurredAt @NotNull, measurements @NotEmpty @Size(max=50); productType @Size(max=20); model, provider and metadata optional; re-verified 2026-12-11 on main 7823f79)",
+      "MetricMeasurement": "dto/MetricMeasurement.java (required: metricName @NotBlank @Size(max=255), quantity @NotNull @Positive; unit @Size(max=64), dimensionKey @Size(max=128), model, provider, tokenType optional; re-verified 2026-12-11)",
+      "BatchCompoundUsageEventRequest": "dto/BatchCompoundUsageEventRequest.java (events @NotEmpty @Size(max=500))",
+      "BatchCompoundIngestResponse": "dto/BatchCompoundIngestResponse.java (results[] one per event in request order: correlationId, success, retryable, accepted, duplicates, failed, errors; top-level failed counts compound events; re-verified 2026-12-11)"
     },
     "requestBodySizeLimitFilter": "config/RequestBodySizeLimitFilter.java L66 (aforo.ingestion.max-request-body-bytes default 16777216; over the limit → 413 problem JSON, chunked bodies counted as read). On origin/jayaforo/w4.4 (usage-ingestor PR #88), not on main b71d9a0 until it merges.",
     "ingestorExceptionHandler": "exception/IngestorExceptionHandler.java (429 + Retry-After: fixed 60 at L67-68, fixed 30 at L272-273, ex.getRetryAfterSeconds() at L107-108 and L125-126; dependency unavailable → 503 + Retry-After 2 s (DATABASE_RETRY_AFTER L45) or 30 s (STORAGE_RETRY_AFTER L47)); UsageEventController.java L432 answers 503 on async-batch overload",
@@ -135,7 +136,7 @@
       "forbiddenTopLevelKeys": [
         "events"
       ],
-      "notes": "correlationId is UUID-TYPED server-side — a non-UUID string 400s and silently drops the event (Rule #21 / 2026-07-05 gateway freeze). ONLY the /api-prefixed path exists; /v1/ingest/compound is NOT mapped. Used by gateway plugins, not by SDKs in this repo."
+      "notes": "correlationId is UUID-TYPED server-side — a non-UUID string 400s and silently drops the event (Rule #21 / 2026-07-05 gateway freeze). ONLY the /api-prefixed path exists; /v1/ingest/compound is NOT mapped. Used by gateway plugins. The server builds each measurement's idempotency key as correlationId:metricName[:dimensionKey]:index, so a resend must keep the measurements in the same order."
     },
     "/api/v1/ingest/compound/batch": {
       "cardinality": "batch-wrapped",
@@ -149,7 +150,7 @@
         "occurredAt",
         "measurements"
       ],
-      "notes": "Batch of compound events. Same UUID correlationId constraint per element. No SDK in this repo targets it today."
+      "notes": "Batch of compound events, body {events:[...]}, at most 500. Same UUID correlationId constraint per element. A 2xx answer names each event in results[] (see responses); a correlationId repeated inside one batch is processed once. Used by the Node and Python LLM wrappers (node/src/llm, python/aforo/llm) through the transport core's 'compound' result format."
     }
   },
   "responses": {
@@ -266,6 +267,64 @@
           }
         }
       }
+    },
+    "/api/v1/ingest/compound/batch": {
+      "method": "POST",
+      "status": 202,
+      "resultsKey": "results",
+      "resultFields": [
+        "correlationId",
+        "success",
+        "retryable",
+        "accepted",
+        "duplicates",
+        "failed",
+        "errors"
+      ],
+      "rules": "results[i] answers events[i]. retryable true: resend the event unchanged (its measurement keys dedupe what was stored). success false and retryable false: permanent rejection. The top-level failed counts compound events whose measurements all failed, not unnamed events.",
+      "examples": {
+        "mixed": {
+          "success": true,
+          "data": {
+            "totalProcessed": 3,
+            "succeeded": 2,
+            "failed": 1,
+            "duplicateCount": 0,
+            "results": [
+              {
+                "correlationId": "55a1e42a-3d95-5321-bd4c-9f9fcb9c6208",
+                "success": true,
+                "retryable": false,
+                "accepted": 4,
+                "duplicates": 0,
+                "failed": 0
+              },
+              {
+                "correlationId": "f3a8fb4e-c7c7-57a5-92df-909874309484",
+                "success": true,
+                "retryable": true,
+                "accepted": 1,
+                "duplicates": 0,
+                "failed": 1,
+                "errors": [
+                  "Agent Output Tokens: temporarily unavailable"
+                ]
+              },
+              {
+                "correlationId": "2bc8dc11-8970-5d68-9d0b-f09bf4d6600d",
+                "success": false,
+                "retryable": false,
+                "accepted": 0,
+                "duplicates": 0,
+                "failed": 2,
+                "errors": [
+                  "occurredAt is more than 90 days old"
+                ]
+              }
+            ]
+          }
+        }
+      }
     }
   },
   "sdks": {
@@ -343,6 +402,14 @@
     },
     "go-ws": {
       "endpoint": "/v1/ingest/batch"
+    },
+    "node-llm": {
+      "endpoint": "/api/v1/ingest/compound/batch",
+      "module": "node/src/llm"
+    },
+    "python-llm": {
+      "endpoint": "/api/v1/ingest/compound/batch",
+      "module": "python/aforo/llm"
     }
   },
   "schemas": {
@@ -587,6 +654,111 @@
           "maxItems": 1000,
           "items": {
             "$ref": "#/schemas/ingestEvent"
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "compoundEvent": {
+      "type": "object",
+      "required": [
+        "correlationId",
+        "customerId",
+        "occurredAt",
+        "measurements"
+      ],
+      "properties": {
+        "correlationId": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "customerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "occurredAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "productType": {
+          "type": "string",
+          "maxLength": 20
+        },
+        "model": {
+          "type": "string"
+        },
+        "provider": {
+          "type": "string"
+        },
+        "metadata": {
+          "type": "object"
+        },
+        "measurements": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 50,
+          "items": {
+            "$ref": "#/schemas/compoundMeasurement"
+          }
+        }
+      }
+    },
+    "compoundMeasurement": {
+      "type": "object",
+      "required": [
+        "metricName",
+        "quantity"
+      ],
+      "properties": {
+        "metricName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 255
+        },
+        "quantity": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        },
+        "unit": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "model": {
+          "type": "string"
+        },
+        "provider": {
+          "type": "string"
+        },
+        "tokenType": {
+          "type": "string",
+          "enum": [
+            "INPUT",
+            "OUTPUT",
+            "CACHE_READ",
+            "CACHE_WRITE",
+            "REASONING"
+          ],
+          "x-unknownValue": "dropped"
+        },
+        "dimensionKey": {
+          "type": "string",
+          "maxLength": 128
+        }
+      }
+    },
+    "compoundBatch": {
+      "type": "object",
+      "required": [
+        "events"
+      ],
+      "properties": {
+        "events": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 500,
+          "items": {
+            "$ref": "#/schemas/compoundEvent"
           }
         }
       },

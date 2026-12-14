@@ -59,6 +59,7 @@ from .policy import (
     DEFAULT_QUEUE_CAPACITY,
     INGEST_PATH,
     MAX_BATCH_EVENTS,
+    MAX_COMPOUND_BATCH_EVENTS,
     MAX_RESPONSE_BODY_BYTES,
     MAX_RETRIES,
     REQUEST_TIMEOUT_S,
@@ -160,6 +161,26 @@ def unwrap_envelope(payload: Any) -> Any:
     return payload
 
 
+def _compound_outcomes(payload: Any, count: int) -> Optional[List["tuple[int, bool, str]"]]:
+    """The compound batch answer (``/api/v1/ingest/compound/batch``) as
+    ``(index, retryable, message)`` for each event that was not stored:
+    ``results[i]`` answers event i. None when the answer does not name every
+    event (the batch rules then apply)."""
+    results = payload.get("results") if isinstance(payload, dict) else None
+    if not isinstance(results, list) or len(results) != count:
+        return None
+    out: List["tuple[int, bool, str]"] = []
+    for idx, result in enumerate(results):
+        result = result if isinstance(result, dict) else {}
+        if result.get("retryable") is True:
+            out.append((idx, True, "retryable"))
+        elif result.get("success") is not True:
+            errors = result.get("errors")
+            text = "; ".join(str(e) for e in errors) if isinstance(errors, list) else ""
+            out.append((idx, False, text or "rejected"))
+    return out
+
+
 def _default_serialize(item: Any) -> Dict[str, Any]:
     if isinstance(item, dict):
         return item
@@ -222,6 +243,7 @@ class TransportCore:
         http_transport: Optional[httpx.BaseTransport] = None,
         register_atexit: bool = True,
         compression: str = "gzip",
+        result_format: str = "batch",
     ) -> None:
         if not isinstance(api_key, str) or not api_key.strip():
             raise ValueError("api_key is required")
@@ -235,6 +257,12 @@ class TransportCore:
                              "sent in the X-API-Key header; check how it was read (the key is not shown)")
         if compression not in ("gzip", "none"):
             raise ValueError('compression must be "gzip" or "none"')
+        # How a 2xx answer names failed events: "batch" (errors[] with index /
+        # retryable, /v1/ingest/batch) or "compound" (results[i] answers event i,
+        # /api/v1/ingest/compound/batch). TRANSPORT-SPEC.md "Compound batches".
+        if result_format not in ("batch", "compound"):
+            raise ValueError('result_format must be "batch" or "compound"')
+        self._result_format = result_format
         self._gzip = compression == "gzip"
         self._url = validate_base_url(base_url, allow_insecure_http) + path
         self._name = name
@@ -252,7 +280,9 @@ class TransportCore:
             count = int(flush_count)
         except (TypeError, ValueError):
             count = DEFAULT_FLUSH_COUNT
-        self._flush_count = max(1, min(count, MAX_BATCH_EVENTS))
+        # The compound batch endpoint takes at most 500 events per request.
+        max_batch = MAX_COMPOUND_BATCH_EVENTS if result_format == "compound" else MAX_BATCH_EVENTS
+        self._flush_count = max(1, min(count, max_batch))
         self._flush_interval = max(0.01, float(flush_interval))
         if int(max_queue_size) < 1:
             raise ValueError("max_queue_size must be >= 1")
@@ -1034,7 +1064,14 @@ class TransportCore:
         retryable: List[int] = []
         rejected: List[int] = []
         messages: List[str] = []
-        if isinstance(payload, dict):
+        compound = _compound_outcomes(payload, count) if self._result_format == "compound" else None
+        if compound is not None:
+            for idx, is_retryable, message in compound:
+                if len(messages) < 10 and not is_retryable:
+                    messages.append(self._redact(f"[{idx}] {message}"))
+                (retryable if is_retryable else rejected).append(idx)
+            failed = len(retryable) + len(rejected)
+        elif isinstance(payload, dict):
             raw_failed = payload.get("failed")
             if isinstance(raw_failed, int) and not isinstance(raw_failed, bool) and raw_failed > 0:
                 failed = min(raw_failed, count)
