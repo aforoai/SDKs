@@ -59,6 +59,26 @@ A fault:
 their keys. `maxInFlight` is the highest number of concurrent ingest requests
 seen, which is how the suites prove a client runs a single flusher.
 
+## Compound ingest (LLM usage capture)
+
+`POST /api/v1/ingest/compound/batch` (`{"events":[…]}`, at most 500) and the
+single `POST /api/v1/ingest/compound` validate each event against
+`schemas.compoundEvent` / `schemas.compoundMeasurement`. As in the ingestor,
+one invalid event (a correlation id that is not a UUID, a blank customer, no
+measurements, a quantity that is not positive) fails the whole request with
+400. Each measurement is stored under the ingestor's key
+`correlationId:metricName[:dimensionKey]:index`, so a resent event is counted
+as duplicates. A 202 batch answer has `results[]`, one per event, with
+`success` and `retryable`; an event more than 90 days old or 5 minutes ahead
+is answered `success: false`, not retryable.
+
+Faults for these paths are queued with `"match": "compound"`; `status`,
+`retryAfter`, `delayMs`, `reset` and `hang` work as for the batch endpoint, and
+`perEvent: [{index, retryable, message, partial}]` answers one event as failed
+(`partial: true` stores its first measurement only). `state` adds
+`compoundEvents` (first copy of each stored event) and `measurements` (every
+stored measurement with its `key`).
+
 ## Tests
 
 ```bash

@@ -11,7 +11,7 @@ import { request } from 'http';
 import * as path from 'path';
 
 export interface MockFault {
-  match?: 'ingest' | 'quota';
+  match?: 'ingest' | 'quota' | 'compound';
   times?: number;
   status?: number;
   retryAfter?: string;
@@ -24,7 +24,7 @@ export interface MockFault {
   stallBody?: boolean;
   /** Send the 202 body one byte every dripMs ms. */
   dripMs?: number;
-  perEvent?: Array<{ index: number; message?: string; retryable?: boolean }>;
+  perEvent?: Array<{ index: number; message?: string; retryable?: boolean; partial?: boolean }>;
   /** Opt-in: 429 + X-RateLimit-Limit for requests with more than this many events (HARD per-key limit). */
   rateLimit?: number;
 }

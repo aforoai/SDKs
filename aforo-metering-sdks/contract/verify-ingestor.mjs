@@ -125,7 +125,57 @@ export function verify(ingestorRoot, contract) {
     warnings.push('the ingestor now decodes gzip request bodies; transportPolicy.compression.gzip can be turned on');
   }
 
+  // 7. Compound events (LLM usage capture, 2026-12-11): the event and measurement
+  //    DTOs, the batch limit and the per-event results the 'compound' core reads.
+  if (contract.schemas.compoundEvent) {
+    checkSchema('compoundEvent', contract.schemas.compoundEvent, parseDtoFields(need('dto/CompoundUsageEventRequest.java')), findings, ['measurements']);
+    checkSchema('compoundMeasurement', contract.schemas.compoundMeasurement, parseDtoFields(need('dto/MetricMeasurement.java')), findings);
+    const measurementsMax = /@Size\(\s*max\s*=\s*(\d+)[^)]*\)\s*(?:@\w+\s*)*(?:@JsonProperty\("measurements"\))?[\s\S]{0,200}?\bmeasurements\s*;/.exec(read('dto/CompoundUsageEventRequest.java') ?? '')?.[1];
+    if (Number(measurementsMax) !== contract.schemas.compoundEvent.properties.measurements.maxItems) {
+      findings.push(`schemas.compoundEvent.measurements.maxItems is ${contract.schemas.compoundEvent.properties.measurements.maxItems}, DTO @Size(max) is ${measurementsMax}`);
+    }
+    const compoundBatchMax = /@Size\(\s*max\s*=\s*(\d+)/.exec(need('dto/BatchCompoundUsageEventRequest.java'))?.[1];
+    const contractMax = contract.schemas.compoundBatch.properties.events.maxItems;
+    if (Number(compoundBatchMax) !== contractMax || contract.endpoints['/api/v1/ingest/compound/batch']?.maxEvents !== contractMax) {
+      findings.push(`compound batch limit: contract schemas ${contractMax} / endpoint ${contract.endpoints['/api/v1/ingest/compound/batch']?.maxEvents}, BatchCompoundUsageEventRequest @Size(max) is ${compoundBatchMax}`);
+    }
+    const compoundResponse = need('dto/BatchCompoundIngestResponse.java');
+    for (const field of ['results', 'success', 'retryable']) {
+      if (!new RegExp(`private\\s+[\\w<>, ]+\\s+${field}\\s*;`).test(compoundResponse)) {
+        findings.push(`BatchCompoundIngestResponse has no \`${field}\` field, but the 'compound' result format reads it`);
+      }
+    }
+  }
+
   return { findings, warnings };
+}
+
+/** Compare one contract schema with the DTO's fields: limits, enums and required fields. */
+function checkSchema(label, schema, fields, findings, alsoRequired = []) {
+  for (const [name, spec] of Object.entries(schema.properties)) {
+    const f = fields.get(name);
+    if (!f) {
+      findings.push(`schemas.${label}.${name}: no field "${name}" on the DTO`);
+      continue;
+    }
+    if (spec.type === 'string' && spec.maxLength !== f.sizeMax) {
+      findings.push(`schemas.${label}.${name}.maxLength is ${spec.maxLength ?? 'absent'}, DTO @Size(max) is ${f.sizeMax ?? 'absent'}`);
+    }
+    if (spec.enum) {
+      const allowed = f.allowableValues ?? [];
+      if (allowed.join(',') !== spec.enum.join(',')) {
+        findings.push(`schemas.${label}.${name}.enum differs from @Schema allowableValues: contract [${spec.enum}] vs DTO [${allowed}]`);
+      }
+    }
+  }
+  for (const [name, f] of fields) {
+    if (!(name in schema.properties)) findings.push(`DTO field ${name} is missing from schemas.${label}`);
+  }
+  const requiredInDto = [...fields].filter(([n, f]) => f.required || (alsoRequired.includes(n) && f.notEmpty)).map(([n]) => n).sort();
+  const requiredInContract = [...schema.required].sort();
+  if (requiredInDto.join(',') !== requiredInContract.join(',')) {
+    findings.push(`schemas.${label} required fields differ: contract [${requiredInContract}] vs DTO [${requiredInDto}]`);
+  }
 }
 
 /** Field name → {sizeMax, required, allowableValues, digits}, from the annotations above each field. */
@@ -151,6 +201,7 @@ export function parseDtoFields(source) {
     out.set(name, {
       sizeMax: size === undefined ? undefined : Number(size),
       required: /@NotBlank|@NotNull/.test(block),
+      notEmpty: /@NotEmpty/.test(block),
       allowableValues: allowable ? [...allowable.matchAll(/"([^"]+)"/g)].map((x) => x[1]) : undefined,
       digits: digits ? { integer: Number(digits[1]), fraction: Number(digits[2]) } : undefined,
     });

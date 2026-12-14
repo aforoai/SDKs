@@ -92,6 +92,18 @@ makes the copies one implementation.
 | other 4xx | `onDrop("rejected")`, no retry |
 | 408, 429, 5xx, network error, timeout | retry as above; after `maxRetries` → outage |
 
+### Compound batches (2026-12-11, LLM usage capture)
+
+A core built with `resultFormat: 'compound'` (Python `result_format="compound"`) sends the same `{"events":[…]}` body to the path it is given, normally `/api/v1/ingest/compound/batch`, at most 500 events per request (`flushCount` is clamped to 500). The ingestor answers 2xx with `results[]`, one entry per event in request order (`BatchCompoundIngestResponse`), instead of `errors[]`:
+
+| `results[i]` | Action |
+|---|---|
+| `retryable: true` (with or without `success`) | event i goes back to the queue, same correlation id; the ingestor dedupes the measurements it already stored |
+| `success: true`, `retryable` false | done |
+| `success: false`, `retryable` false | `onDrop("rejected")` with the entry's `errors` joined as the detail |
+
+The top-level `failed` counts compound events, not unnamed ones, so it is not read. An answer whose `results` is missing or does not have one entry per event falls back to the batch rules. Every other status is handled as in the table above. The Node and Python cores implement this; Go and Java do not yet. Default `'batch'` is unchanged.
+
 ### Rate-limit split (429 + `X-RateLimit-Limit`, review 2026-11-09)
 
 usage-ingestor's HARD per-key limit (`IngestRateLimiter.checkApiKeyPolicy`)

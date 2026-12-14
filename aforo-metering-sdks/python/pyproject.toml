@@ -4,15 +4,15 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "aforo-metering"
-version = "2.1.1"
-description = "Aforo usage metering SDK — track API usage events with batching, retry, and framework middleware"
+version = "2.2.0"
+description = "Aforo usage metering SDK — track API usage events with batching, retry, framework middleware, and LLM token usage from OpenAI, Anthropic and Gemini clients"
 readme = "README.md"
 license = {text = "Apache-2.0"}
 requires-python = ">=3.9"
 dependencies = [
     "httpx>=0.25.0",
 ]
-keywords = ["aforo", "metering", "usage", "billing", "api", "middleware"]
+keywords = ["aforo", "metering", "usage", "billing", "api", "middleware", "llm", "openai", "anthropic", "gemini", "tokens"]
 classifiers = [
     "Development Status :: 4 - Beta",
     "Intended Audience :: Developers",
@@ -35,6 +35,11 @@ dev = [
     "pytest-asyncio>=0.21.0",
     "httpx>=0.25.0",
     "respx>=0.21.0",
+    # Provider SDKs for tests/test_llm_sdks.py (skipped when absent). Not
+    # dependencies of the package: aforo.llm works with the client you pass.
+    "openai",
+    "anthropic",
+    "google-genai",
 ]
 
 [project.urls]

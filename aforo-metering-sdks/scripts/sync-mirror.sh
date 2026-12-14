@@ -43,7 +43,10 @@ SUBJECT=$(git -C "$ROOT" log -1 --format=%s)
 git -C "$MIRROR" fetch -q origin main
 git -C "$MIRROR" checkout -q -b "sync/metering-sdks-${SHA}" origin/main
 
-rsync -a --delete \
+# --checksum: by default rsync skips a file whose size and timestamp match. Two fresh
+# clones share timestamps, and a version bump (2.1.1 -> 2.2.0) keeps the size, so
+# the default left client.ts and _version.py at the old version.
+rsync -a --checksum --delete \
   --exclude .git --exclude .github --exclude node_modules --exclude dist \
   --exclude target --exclude __pycache__ --exclude '*.egg-info' --exclude coverage \
   --exclude .coverage --exclude .pytest_cache --exclude .venv --exclude .DS_Store \

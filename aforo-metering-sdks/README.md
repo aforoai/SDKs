@@ -27,6 +27,15 @@ buffering, retries, and idempotency for you.
 | `ai.aforo:metering` | [`java/`](./java/) | Maven `ai.aforo:metering` (Java packages are `com.aforo.*`) | Java 17+ |
 | `github.com/aforoai/SDKs/aforo-metering-sdks/go/v2` | [`go/`](./go/) | `go get github.com/aforoai/SDKs/aforo-metering-sdks/go/v2` | Go 1.21+ |
 
+### LLM token usage (Node and Python)
+
+If your service calls OpenAI, Anthropic or Gemini, wrap the client and every
+call is billed by token type (input, output, cache read, cache write,
+reasoning), streams included: `@aforoai/metering/llm` (Node) and `aforo.llm`
+(Python). See the [Node README](node/README.md#llm-token-usage-openai-anthropic-gemini)
+and the [Python README](python/README.md#llm-token-usage-openai-anthropic-gemini);
+rules in [`contract/LLM-USAGE-SPEC.md`](contract/LLM-USAGE-SPEC.md).
+
 ### Reporting the request outcome (`executionStatus`)
 
 Each core SDK accepts an optional execution status per event. It feeds

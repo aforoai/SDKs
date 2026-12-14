@@ -10,6 +10,8 @@ INGEST_PATH = "/v1/ingest/batch"
 #: Events per request: default, and the ingestor's hard limit.
 DEFAULT_FLUSH_COUNT = 500
 MAX_BATCH_EVENTS = 1000
+#: The compound batch endpoint (/api/v1/ingest/compound/batch) takes at most 500 events.
+MAX_COMPOUND_BATCH_EVENTS = 500
 
 #: A batch whose JSON body would exceed this is split before it is sent.
 TARGET_REQUEST_BODY_BYTES = 4 * 1024 * 1024

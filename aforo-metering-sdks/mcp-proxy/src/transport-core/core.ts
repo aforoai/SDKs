@@ -120,6 +120,15 @@ export interface TransportCoreOptions<E extends CoreEvent> {
   allowInsecureHttp?: boolean;
   /** Path appended to baseUrl. Default '/v1/ingest/batch'. */
   path?: string;
+  /**
+   * How a 2xx answer names failed events. 'batch' (default): `errors[]` with
+   * `index` / `retryable`, plus a `failed` count (`/v1/ingest/batch`).
+   * 'compound': `results[i]` answers event i with `success` / `retryable`
+   * (`/api/v1/ingest/compound/batch`); a retryable result is resent with the
+   * same correlation id, success false and not retryable is dropped as
+   * 'rejected'. See TRANSPORT-SPEC.md "Compound batches".
+   */
+  resultFormat?: 'batch' | 'compound';
   /** Sent as User-Agent, e.g. 'aforo-node/2.0.0'. */
   userAgent?: string;
   /** Extra request headers (e.g. X-Tenant-Id). Content-Type, X-API-Key and Content-Encoding cannot be overridden. */
@@ -210,6 +219,7 @@ export const CORE_DEFAULTS = Object.freeze({
   path: '/v1/ingest/batch',
   flushCount: 500,
   maxBatchEvents: 1000,
+  maxCompoundBatchEvents: 500,
   flushIntervalMs: 5000,
   maxQueueSize: 10000,
   maxRetries: 3,
@@ -479,6 +489,26 @@ function errorText(err: unknown): string {
   return String(err).slice(0, 300);
 }
 
+/**
+ * The compound batch answer (`/api/v1/ingest/compound/batch`) as the per-event
+ * error list the batch path reads: `results[i]` answers event i. Returns null
+ * when the answer does not name every event (then the batch rules apply).
+ */
+function compoundOutcomes(body: any, count: number): Array<{ index: number; retryable: boolean; message: string }> | null {
+  const results = body?.results;
+  if (!Array.isArray(results) || results.length !== count) return null;
+  const out: Array<{ index: number; retryable: boolean; message: string }> = [];
+  results.forEach((r: any, index: number) => {
+    if (r?.retryable === true) {
+      out.push({ index, retryable: true, message: 'retryable' });
+    } else if (r?.success !== true) {
+      const errs = Array.isArray(r?.errors) ? r.errors.map((e: unknown) => String(e)).join('; ') : '';
+      out.push({ index, retryable: false, message: errs || 'rejected' });
+    }
+  });
+  return out;
+}
+
 /** The ingestor wraps 2xx bodies in {success, data, meta}; return `data` when present. */
 function unwrapEnvelope(body: unknown): any {
   const b = body as any;
@@ -630,6 +660,7 @@ export class TransportCore<E extends CoreEvent> {
   private readonly onDrop?: (events: E[], reason: CoreDropReason, detail?: string) => void;
   private readonly onError?: (error: CoreTransportError<E>) => void;
   private readonly onAccepted?: (body: unknown, events: E[]) => void;
+  private readonly resultFormat: 'batch' | 'compound';
   private readonly queue: EventDeque<E>;
 
   private dropped = 0;
@@ -703,7 +734,13 @@ export class TransportCore<E extends CoreEvent> {
     }
     this.gzip = options.compression !== 'none';
 
-    this.flushCount = Math.max(1, Math.min(Math.floor(options.flushCount ?? CORE_DEFAULTS.flushCount), CORE_DEFAULTS.maxBatchEvents));
+    if (options.resultFormat !== undefined && options.resultFormat !== 'batch' && options.resultFormat !== 'compound') {
+      throw new Error(`Aforo resultFormat must be 'batch' or 'compound'`);
+    }
+    this.resultFormat = options.resultFormat ?? 'batch';
+    // The compound batch endpoint takes at most 500 events per request.
+    const maxBatch = this.resultFormat === 'compound' ? CORE_DEFAULTS.maxCompoundBatchEvents : CORE_DEFAULTS.maxBatchEvents;
+    this.flushCount = Math.max(1, Math.min(Math.floor(options.flushCount ?? CORE_DEFAULTS.flushCount), maxBatch));
     this.flushIntervalMs = Math.max(1, options.flushIntervalMs ?? CORE_DEFAULTS.flushIntervalMs);
     this.maxRetries = Math.max(0, Math.floor(options.maxRetries ?? CORE_DEFAULTS.maxRetries));
     this.retryBaseMs = Math.max(0, options.retryBaseMs ?? CORE_DEFAULTS.retryBaseMs);
@@ -1306,8 +1343,10 @@ export class TransportCore<E extends CoreEvent> {
     } catch (err) {
       this.logDebug(`ingest response body unreadable: ${errorText(err)}`);
     }
-    const errors: any[] = Array.isArray(body?.errors) ? body.errors : [];
-    const reportedFailed = typeof body?.failed === 'number' && body.failed > 0 ? Math.floor(body.failed) : 0;
+    const compoundResults = this.resultFormat === 'compound' ? compoundOutcomes(body, chunk.length) : null;
+    const errors: any[] = compoundResults ?? (Array.isArray(body?.errors) ? body.errors : []);
+    // A compound answer names every event in results[]; its `failed` counts events, not unnamed ones.
+    const reportedFailed = compoundResults ? 0 : typeof body?.failed === 'number' && body.failed > 0 ? Math.floor(body.failed) : 0;
     const seen = new Set<number>();
     const rejected: E[] = [];
     const retryable: E[] = [];

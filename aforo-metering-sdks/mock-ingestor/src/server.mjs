@@ -3,7 +3,9 @@
 // Zero dependencies, so every language's test suite can start it with plain
 // `node`. It speaks the contract in ../../contract/ingest-contract.json:
 // POST /v1/ingest/batch (and the /api/v1 alias) validated against
-// schemas.ingestEvent and transportPolicy.batch, plus POST /api/v1/quota/check.
+// schemas.ingestEvent and transportPolicy.batch, POST /api/v1/ingest/compound
+// and /compound/batch validated against schemas.compoundEvent (LLM usage
+// capture), plus POST /api/v1/quota/check.
 // Tests script faults over /__control/* and read back what was received.
 
 import zlib from 'node:zlib';
@@ -16,6 +18,12 @@ const HERE = path.dirname(fileURLToPath(import.meta.url));
 export const DEFAULT_CONTRACT_PATH = path.resolve(HERE, '../../contract/ingest-contract.json');
 
 const INGEST_PATHS = new Set(['/v1/ingest/batch', '/api/v1/ingest/batch']);
+const COMPOUND_BATCH_PATH = '/api/v1/ingest/compound/batch';
+const COMPOUND_PATH = '/api/v1/ingest/compound';
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+/** As CompoundEventDecomposer: events older than 90 days or more than 5 minutes ahead are refused. */
+const MAX_AGE_MS = 90 * 24 * 3600 * 1000;
+const MAX_SKEW_MS = 5 * 60 * 1000;
 const QUOTA_PATH = '/api/v1/quota/check';
 
 /** Loads the parts of the contract the mock enforces. */
@@ -26,12 +34,80 @@ export function loadContract(contractPath = DEFAULT_CONTRACT_PATH) {
   if (!schema || !policy) {
     throw new Error(`contract ${contractPath} has no schemas.ingestEvent / transportPolicy (need contract v2)`);
   }
+  const compound = contract.schemas?.compoundEvent;
   return {
     required: schema.required,
     properties: schema.properties,
     maxEvents: policy.batch.maxEvents,
     maxRequestBodyBytes: policy.batch.maxRequestBodyBytes,
+    compound: compound
+      ? {
+          event: compound,
+          measurement: contract.schemas.compoundMeasurement,
+          maxEvents: contract.schemas.compoundBatch.properties.events.maxItems,
+          maxMeasurements: compound.properties.measurements.maxItems,
+        }
+      : null,
   };
+}
+
+/**
+ * Validates one compound event as the ingestor's bean validation does (a
+ * failure here fails the whole request with 400). Returns a message or null.
+ */
+export function validateCompoundEvent(event, rules) {
+  if (event === null || typeof event !== 'object' || Array.isArray(event)) return 'event must be an object';
+  if (typeof event.correlationId !== 'string' || !UUID_RE.test(event.correlationId)) return 'correlationId must be a UUID';
+  const { measurements, ...rest } = event;
+  const top = validateEvent(rest, { required: rules.event.required.filter((f) => f !== 'measurements'), properties: Object.fromEntries(Object.entries(rules.event.properties).filter(([k]) => k !== 'measurements' && k !== 'correlationId')) });
+  if (top) return top;
+  if (event.metadata !== undefined && event.metadata !== null && (typeof event.metadata !== 'object' || Array.isArray(event.metadata))) return 'metadata must be an object';
+  if (!Array.isArray(measurements) || measurements.length === 0) return 'At least one measurement is required';
+  if (measurements.length > rules.maxMeasurements) return `Maximum ${rules.maxMeasurements} measurements per compound event`;
+  for (let i = 0; i < measurements.length; i++) {
+    const msg = validateEvent(measurements[i], rules.measurement);
+    if (msg) return `measurements[${i}].${msg}`;
+  }
+  return null;
+}
+
+/**
+ * Required fields per product type (aforo-common descriptors/*.json,
+ * eventSchema.requiredFields, read 2026-12-11). A decomposed compound event
+ * carries only customer, metric, quantity, time, product type, model,
+ * provider, token type, metadata and traceId (= the correlation id), so a
+ * required field can only come from metadata (or trace_id from traceId).
+ */
+export const PRODUCT_TYPE_REQUIRED_FIELDS = Object.freeze({
+  API: [],
+  AGENTIC_API: ['endpoint', 'method', 'status_code', 'trace_id'],
+  AI_AGENT: ['agent_id', 'session_id'],
+  MCP_SERVER: ['tool_name', 'agent_id'],
+  GRAPHQL_API: ['gql_operation_type'],
+  GRPC_API: ['grpc_service', 'grpc_method'],
+  WEBSOCKET_API: ['ws_connection_id'],
+  MQTT_BROKER: ['mqtt_topic'],
+});
+
+/**
+ * Why the ingestor's production profile would refuse every measurement of
+ * this compound event (require-explicit-product-type=true, then the product
+ * type's required fields), or null. Answered per event, not with a 400.
+ */
+export function compoundProductTypeProblem(event) {
+  const type = typeof event.productType === 'string' ? event.productType.trim().toUpperCase() : '';
+  if (!type) return 'productType is required. Heuristic inference is disabled in this profile';
+  const required = PRODUCT_TYPE_REQUIRED_FIELDS[type];
+  if (!required) return `No event schema descriptor is available for productType='${type}'`;
+  const meta = event.metadata && typeof event.metadata === 'object' ? event.metadata : {};
+  const missing = required.filter((f) => f !== 'trace_id' && (meta[f] === undefined || meta[f] === null || String(meta[f]).trim() === ''));
+  return missing.length ? `${type} validation failed: ${missing.map((f) => `${f} is required for ${type} events`).join('; ')}` : null;
+}
+
+/** The idempotency key the ingestor derives for measurement `index` (CompoundEventDecomposer). */
+export function measurementKey(correlationId, measurement, index) {
+  const dim = measurement.dimensionKey;
+  return dim ? `${correlationId}:${measurement.metricName}:${dim}:${index}` : `${correlationId}:${measurement.metricName}:${index}`;
 }
 
 /** Problem-detail JSON, the shape the real ingestor uses for errors (not wrapped). */
@@ -108,6 +184,8 @@ export async function startMockIngestor(opts = {}) {
       inFlight: 0,
       maxInFlight: 0,
       quotaChecks: [],
+      compoundEvents: [],
+      measurements: [],
     };
   }
 
@@ -157,6 +235,9 @@ export async function startMockIngestor(opts = {}) {
     if (url.pathname.startsWith('/__control/')) return control(url.pathname, req, res);
     if (req.method === 'POST' && INGEST_PATHS.has(url.pathname)) return ingest(url.pathname, req, res);
     if (req.method === 'POST' && url.pathname === QUOTA_PATH) return quota(req, res);
+    if (req.method === 'POST' && (url.pathname === COMPOUND_BATCH_PATH || url.pathname === COMPOUND_PATH) && rules.compound) {
+      return compound(url.pathname, req, res);
+    }
     return send(res, 404, problem(404, 'Not Found', `${req.method} ${url.pathname} is not mapped`));
   }
 
@@ -196,6 +277,10 @@ export async function startMockIngestor(opts = {}) {
       inFlight: st.inFlight,
       faultsRemaining: st.faults.length,
       quotaChecks: st.quotaChecks,
+      // Compound ingest: every event the mock stored (first copy per correlationId)
+      // and every stored measurement with the key the ingestor would give it.
+      compoundEvents: st.compoundEvents,
+      measurements: st.measurements,
     };
   }
 
@@ -366,6 +451,133 @@ export async function startMockIngestor(opts = {}) {
         data: { accepted, duplicates, failed: errors.length, errors, killedSessionIds: fault?.killedSessionIds ?? [] },
         meta: {},
       }, limited ? { 'X-RateLimit-Limit': String(limited.rateLimit) } : {});
+    } finally {
+      if (hung && !req.socket.destroyed) {
+        req.socket.once('close', () => {
+          st.inFlight -= 1;
+        });
+      } else {
+        st.inFlight -= 1;
+      }
+    }
+  }
+
+  /**
+   * POST /api/v1/ingest/compound/batch (and the single /api/v1/ingest/compound).
+   * Faults are queued with `match: "compound"`: the timing and status faults of
+   * the batch endpoint, plus `perEvent: [{index, retryable, message, partial}]`
+   * to answer one event's result as failed (partial: one measurement stored).
+   */
+  async function compound(pathname, req, res) {
+    const cr = rules.compound;
+    const batch = pathname === COMPOUND_BATCH_PATH;
+    st.inFlight += 1;
+    st.maxInFlight = Math.max(st.maxInFlight, st.inFlight);
+    const record = { at: new Date().toISOString(), path: pathname, contentEncoding: req.headers['content-encoding'] ?? null,
+      apiKeyPresent: Boolean(req.headers['x-api-key']), bytes: 0, eventCount: 0, status: 0, correlationIds: [] };
+    st.requests.push(record);
+    let hung = false;
+    try {
+      const { over, total, buf } = await readBody(req, rules.maxRequestBodyBytes);
+      record.bytes = total;
+      const coding = String(record.contentEncoding ?? '').trim().toLowerCase();
+      let decoded = buf;
+      if (buf && (coding === 'gzip' || coding === 'x-gzip')) {
+        try {
+          decoded = zlib.gunzipSync(buf, { maxOutputLength: rules.maxRequestBodyBytes });
+        } catch {
+          decoded = null;
+        }
+      }
+      let parsed = null;
+      try {
+        parsed = decoded ? JSON.parse(decoded.toString('utf8')) : null;
+      } catch {
+        parsed = null;
+      }
+      const events = batch ? parsed?.events : parsed ? [parsed] : null;
+      if (Array.isArray(events)) {
+        record.eventCount = events.length;
+        record.correlationIds = events.map((e) => e?.correlationId ?? null);
+      }
+      const fault = nextFault('compound', record.eventCount);
+      if (await applyTimingFault(fault, req, res)) {
+        record.status = fault.reset ? -1 : -2;
+        hung = !fault.reset;
+        return;
+      }
+      const reply = (status, body, headers) => {
+        record.status = status;
+        send(res, status, body, headers);
+      };
+      if (fault?.status) {
+        const headers = fault.retryAfter !== undefined ? { 'Retry-After': String(fault.retryAfter) } : {};
+        return reply(fault.status, fault.body ?? problem(fault.status, 'Injected fault', `status ${fault.status}`), headers);
+      }
+      const key = req.headers['x-api-key'];
+      if (!key || (opts.apiKey && key !== opts.apiKey)) return reply(401, problem(401, 'Unauthorized', 'missing or invalid X-API-Key'));
+      if (over) return reply(413, problem(413, 'Payload Too Large', `request body exceeds ${rules.maxRequestBodyBytes} bytes`));
+      if (!decoded) return reply(400, problem(400, 'Bad Request', 'malformed gzip body'));
+      if (!parsed || !Array.isArray(events)) return reply(400, problem(400, 'Bad Request', 'malformed JSON'));
+      if (events.length === 0) return reply(400, problem(400, 'Bad Request', 'events: At least one compound event is required'));
+      if (events.length > cr.maxEvents) return reply(400, problem(400, 'Bad Request', `events: Maximum ${cr.maxEvents} compound events per batch`));
+      for (let i = 0; i < events.length; i++) {
+        const msg = validateCompoundEvent(events[i], cr);
+        if (msg) return reply(400, problem(400, 'Validation failed', `events[${i}].${msg}`));
+      }
+      const injected = new Map((fault?.perEvent ?? []).map((p) => [p.index, p]));
+      const seen = new Set();
+      const now = Date.now();
+      const results = events.map((event, index) => {
+        const out = { correlationId: event.correlationId, success: false, retryable: false, accepted: 0, duplicates: 0, failed: 0 };
+        if (seen.has(event.correlationId)) return { ...out, errors: ['Duplicate correlationId in batch'] };
+        seen.add(event.correlationId);
+        const inj = injected.get(index);
+        const at = Date.parse(event.occurredAt);
+        if (!inj && (now - at > MAX_AGE_MS || at - now > MAX_SKEW_MS)) {
+          return { ...out, failed: event.measurements.length, errors: ['occurredAt is outside the accepted window'] };
+        }
+        const typeProblem = inj ? null : compoundProductTypeProblem(event);
+        if (typeProblem) return { ...out, failed: event.measurements.length, errors: [typeProblem] };
+        const storeUpTo = inj ? (inj.partial ? 1 : 0) : event.measurements.length;
+        event.measurements.forEach((m, i) => {
+          if (i >= storeUpTo) {
+            out.failed += 1;
+            return;
+          }
+          const k = `${key}\u0000${measurementKey(event.correlationId, m, i)}`;
+          if (st.keys.has(k)) {
+            out.duplicates += 1;
+            st.duplicates += 1;
+            return;
+          }
+          st.keys.set(k, true);
+          st.measurements.push({ correlationId: event.correlationId, key: measurementKey(event.correlationId, m, i), ...m });
+          out.accepted += 1;
+        });
+        if (storeUpTo > 0 && !st.compoundEvents.some((e) => e.correlationId === event.correlationId)) st.compoundEvents.push(event);
+        out.success = out.accepted + out.duplicates > 0;
+        if (inj) {
+          out.retryable = Boolean(inj.retryable);
+          out.errors = [inj.message ?? 'injected failure'];
+        }
+        return out;
+      });
+      if (!batch) {
+        const r = results[0];
+        return reply(202, { success: true, data: { correlationId: r.correlationId, accepted: r.accepted, duplicates: r.duplicates, failed: r.failed }, meta: {} });
+      }
+      return reply(202, {
+        success: true,
+        data: {
+          totalProcessed: events.length,
+          succeeded: results.filter((r) => r.success).length,
+          failed: results.filter((r) => !r.success && r.accepted + r.duplicates === 0 && r.errors?.[0] !== 'Duplicate correlationId in batch').length,
+          duplicateCount: results.filter((r) => r.errors?.[0] === 'Duplicate correlationId in batch').length,
+          results,
+        },
+        meta: {},
+      });
     } finally {
       if (hung && !req.socket.destroyed) {
         req.socket.once('close', () => {

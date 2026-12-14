@@ -39,7 +39,25 @@ function dtoFrom(c, mutate = (n, lines) => lines) {
   return parts.join('\n\n');
 }
 
-function tree(c, { dto, batchMax = c.transportPolicy.batch.maxEvents, cap = c.transportPolicy.batch.maxRequestBodyBytes, retryable = true, extraMapping = '', gzip = c.transportPolicy.compression.gzip } = {}) {
+/** A Java class whose fields follow one contract schema (compound DTOs). */
+function classFrom(className, schema, { mutate = (n, lines) => lines, listFields = {} } = {}) {
+  const parts = [`public class ${className} {`];
+  for (const [name, spec] of Object.entries(schema.properties)) {
+    let lines = [];
+    if (schema.required.includes(name)) lines.push(spec.type === 'string' ? '    @NotBlank' : spec.type === 'array' ? '    @NotEmpty' : '    @NotNull');
+    if (spec.maxLength !== undefined) lines.push(`    @Size(max = ${spec.maxLength})`);
+    if (spec.maxItems !== undefined) lines.push(`    @Size(max = ${spec.maxItems}, message = "Maximum")`);
+    if (spec.enum) lines.push(`    @Schema(allowableValues = {${spec.enum.map((v) => `"${v}"`).join(', ')}})`);
+    const type = listFields[name] ?? (spec.format === 'uuid' ? 'UUID' : spec.format === 'date-time' ? 'Instant' : javaType(spec));
+    lines.push(`    private ${type} ${name};`);
+    lines = mutate(name, lines);
+    parts.push(lines.join('\n'));
+  }
+  parts.push('}');
+  return parts.join('\n\n');
+}
+
+function tree(c, { dto, batchMax = c.transportPolicy.batch.maxEvents, cap = c.transportPolicy.batch.maxRequestBodyBytes, retryable = true, extraMapping = '', gzip = c.transportPolicy.compression.gzip, compoundDto, compoundBatchMax = c.schemas.compoundBatch.properties.events.maxItems, compoundResults = true } = {}) {
   const root = mkdtempSync(path.join(tmpdir(), 'ingestor-'));
   const base = path.join(root, PKG);
   for (const d of ['controller', 'dto', 'config']) mkdirSync(path.join(base, d), { recursive: true });
@@ -51,6 +69,10 @@ function tree(c, { dto, batchMax = c.transportPolicy.batch.maxEvents, cap = c.tr
   writeFileSync(path.join(base, 'dto/IngestBatchRequest.java'), `    @NotEmpty\n    @Size(max = ${batchMax}, message = "Maximum")\n    private List<IngestUsageEventRequest> events;`);
   writeFileSync(path.join(base, 'config/RequestBodySizeLimitFilter.java'), `@Value("\${aforo.ingestion.max-request-body-bytes:${cap}}") long maxBytes`);
   writeFileSync(path.join(base, 'dto/IngestBatchResponse.java'), retryable ? '        private boolean retryable;' : '        private String message;');
+  writeFileSync(path.join(base, 'dto/CompoundUsageEventRequest.java'), compoundDto ?? classFrom('CompoundUsageEventRequest', c.schemas.compoundEvent, { listFields: { measurements: 'List<MetricMeasurement>' } }));
+  writeFileSync(path.join(base, 'dto/MetricMeasurement.java'), classFrom('MetricMeasurement', c.schemas.compoundMeasurement));
+  writeFileSync(path.join(base, 'dto/BatchCompoundUsageEventRequest.java'), `    @NotEmpty\n    @Size(max = ${compoundBatchMax}, message = "Maximum")\n    private List<CompoundUsageEventRequest> events;`);
+  writeFileSync(path.join(base, 'dto/BatchCompoundIngestResponse.java'), compoundResults ? '    private List<CompoundEventResult> results;\n        private boolean success;\n        private boolean retryable;' : '    private int failed;');
   // usage-ingestor decodes gzip in config/GzipRequestFilter (wave 8, G269).
   if (gzip) writeFileSync(path.join(base, 'config/GzipRequestFilter.java'), 'GZIPInputStream');
   return root;
@@ -122,6 +144,23 @@ test('the parser ignores comments and semicolons inside annotation strings', () 
     private String status;
     // @NotBlank
     private String other;`);
-  assert.deepEqual(fields.get('status'), { sizeMax: 20, required: false, allowableValues: ['A', 'B'], digits: undefined });
+  assert.deepEqual(fields.get('status'), { sizeMax: 20, required: false, notEmpty: false, allowableValues: ['A', 'B'], digits: undefined });
   assert.equal(fields.get('other').required, false);
+});
+
+test('compound event: a changed limit, a new field, the batch limit and the results flags are drift', () => {
+  const changed = classFrom('CompoundUsageEventRequest', contract.schemas.compoundEvent, {
+    listFields: { measurements: 'List<MetricMeasurement>' },
+    mutate: (n, lines) => (n === 'customerId' ? lines.map((l) => l.replace('@Size(max = 64)', '@Size(max = 100)')) : lines),
+  });
+  assert.ok(check({ compoundDto: changed }).findings.some((f) => /compoundEvent\.customerId\.maxLength is 64/.test(f)));
+  const extra = classFrom('CompoundUsageEventRequest', contract.schemas.compoundEvent, { listFields: { measurements: 'List<MetricMeasurement>' } }).replace(/}\s*$/, '    private String region;\n}');
+  assert.ok(check({ compoundDto: extra }).findings.some((f) => /region is missing from schemas\.compoundEvent/.test(f)));
+  const fewer = classFrom('CompoundUsageEventRequest', contract.schemas.compoundEvent, {
+    listFields: { measurements: 'List<MetricMeasurement>' },
+    mutate: (n, lines) => (n === 'measurements' ? lines.map((l) => l.replace('max = 50', 'max = 20')) : lines),
+  });
+  assert.ok(check({ compoundDto: fewer }).findings.some((f) => /measurements\.maxItems is 50/.test(f)));
+  assert.ok(check({ compoundBatchMax: 1000 }).findings.some((f) => /compound batch limit/.test(f)));
+  assert.ok(check({ compoundResults: false }).findings.some((f) => /BatchCompoundIngestResponse has no `results`/.test(f)));
 });

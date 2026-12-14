@@ -2,7 +2,7 @@
 
 Track API usage from your Node service and send it to Aforo for billing. A queued, batched, retrying client plus Express / Fastify / Koa middleware — `track()` returns immediately and one background sender ships events, so metering never sits in your request path and an ingestor outage does not lose usage.
 
-**Version:** 2.1.1 · Apache-2.0 · [Changelog](CHANGELOG.md) · [User guide](USER_GUIDE.md)
+**Version:** 2.2.0 · Apache-2.0 · [Changelog](CHANGELOG.md) · [User guide](USER_GUIDE.md)
 
 ## Install
 
@@ -119,6 +119,45 @@ When a 2xx response reports failures without saying which events, the count is a
 ### Sessions
 
 `startSession(sessionId, productType = 'AI_AGENT')` sends a `system.session.heartbeat` event immediately and every 30s; `endSession()` sends a final `SESSION_END` heartbeat and flushes buffered usage. Heartbeats carry quantity 1, top-level `sessionId`/`productType`/`sessionBoundary`, and customer `system`; the ingestor intercepts them before billing. Each one goes in its own request, never inside a usage batch, and is best-effort (no retries; failures never affect usage delivery). The timer does not keep the process alive and stops on `endSession()`/`shutdown()`.
+
+## LLM token usage (OpenAI, Anthropic, Gemini)
+
+`@aforoai/metering/llm` wraps a provider client so every call sends one usage event with its tokens counted by type: input, output, cache read, cache write and reasoning. Streams are metered too, including streams the caller stops early. Your code gets exactly what the unwrapped client returns: the same objects, the same stream chunks in the same order, and the same errors.
+
+```ts
+import OpenAI from 'openai';
+import { AforoLlmMeter, customerFromContext, withAforoContext } from '@aforoai/metering/llm';
+
+const meter = new AforoLlmMeter({ apiKey: process.env.AFORO_API_KEY!, baseUrl: 'https://api.aforo.ai' });
+const openai = meter.wrapOpenAI(new OpenAI(), { customer: customerFromContext });
+
+// Per request: who the usage is billed to (and, optionally, your session / trace ids).
+await withAforoContext({ customerId: account.id, sessionId: conversation.id }, async () => {
+  const stream = await openai.chat.completions.create({ model: 'gpt-4.1', messages, stream: true });
+  for await (const chunk of stream) send(chunk);
+});
+
+process.on('SIGTERM', async () => { await meter.shutdown(); process.exit(0); });
+```
+
+| Wrapper | Metered calls |
+|---|---|
+| `meter.wrapOpenAI(client, options)` | `chat.completions.create`, `responses.create` (streamed or not) |
+| `meter.wrapAnthropic(client, options)` | `messages.create`, `beta.messages.create` |
+| `meter.wrapGemini(client, options)` (a `GoogleGenAI`) | `models.generateContent`, `models.generateContentStream` |
+
+- **`customer` is required:** a fixed id, a function of the call, or `customerFromContext`. A call with no customer still runs; its event is dropped as `invalid` (see `onDrop`).
+- **`productType` defaults to `API`.** The ingestor needs a product type on every event and checks its required fields. To bill under an AI Agent product, set `productType: 'AI_AGENT'` and give an agent id and a session id (`withAforoContext({ customerId, agentId, sessionId })`, or the `agentId` / `sessionId` wrap options): the ingestor refuses AI_AGENT events without them.
+- **Event:** one compound event per provider response, sent to `/api/v1/ingest/compound/batch`, with one measurement per token type above zero and `model` / `provider` at the top level. The default billable units are `Agent Input Tokens`, `Agent Output Tokens`, `Agent Cache Read Tokens`, `Agent Cache Write Tokens` and `Agent Reasoning Tokens`; change them with `metricNames`.
+- **No double counting:** OpenAI cached tokens and reasoning tokens, and Anthropic thinking tokens, are taken out of the input and output counts that contain them. The full mapping table is in [`contract/LLM-USAGE-SPEC.md`](../contract/LLM-USAGE-SPEC.md).
+- **OpenAI streams:** usage arrives only when the request asks for it. The wrapper adds `stream_options.include_usage: true` when you did not set it, and hides the extra usage chunk and the `usage: null` field from your loop. `injectStreamUsage: false` turns this off.
+- **Streams that end early** (`break`, an abort, a provider or network error, a stream dropped unread): the event has what the provider reported plus an estimate of the rest, `ceil(characters / 4)`, marked `metadata.tokens_estimated: true` with a reason (`aborted`, `error`, `abandoned`, `no_usage`). Pass `estimateTokens` to use your own tokenizer. Reported counts are never replaced.
+- **Same response, one event:** when the client talks to the provider's own API (`api.openai.com`, Azure OpenAI, `api.anthropic.com`, the Gemini and Vertex AI hosts), the correlation id is derived from the provider's response id, so a resend never bills twice. Other OpenAI-compatible servers may reuse response ids (older Ollama versions did), which would make the ingestor drop later calls as duplicates, so their calls get a new id each. To key a host you trust by its response ids, add it with `trustedResponseIdHosts: ['llm.internal.example']` (`*` followed by a suffix, such as `*.internal.example`, matches any longer host ending with it). The host comes from the client's base URL when you wrap it.
+- **Background responses:** an OpenAI Responses call with `background: true` returns `queued` or `in_progress` and sends nothing; the provider bills it when it completes. Fetching the finished response later is not metered.
+- **Privacy:** prompt and completion text never leave the process; only counts, model, provider and ids are sent.
+- **Not metered:** `asResponse()`, a call whose result is never awaited, a background Responses call (see above), SDK helpers that do not go through `create` (`.stream()`, `.parse()`, `.runTools()`), and Gemini's automatic function calling beyond the last request.
+
+The provider SDKs are not dependencies of this package; you bring your own client. Run a fake streamed call end to end against the mock ingestor with `node examples/llm-usage/stream-to-mock-ingestor.mjs` (after `npm run build`).
 
 ## Walk me through it
 
