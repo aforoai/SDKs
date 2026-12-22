@@ -1,6 +1,6 @@
 # @aforoai/metering — User Guide
 
-**Version:** 2.2.0 · **Updated:** 2026-12-11 · **Audience:** Node/TypeScript engineers wiring usage metering into an API or service.
+**Version:** 2.2.1 · **Updated:** 2026-12-22 · **Audience:** Node/TypeScript engineers wiring usage metering into an API or service.
 
 ## What you'll build
 
@@ -21,9 +21,9 @@ Install `2.0.0` or later. `1.0.0` on npm was built from an older copy of this co
 git clone https://github.com/aforoai/SDKs.git
 cd SDKs/aforo-metering-sdks/node
 npm install && npm run build
-npm pack            # -> aforo-metering-2.2.0.tgz
+npm pack            # -> aforo-metering-2.2.1.tgz
 cd /path/to/your-app
-npm i /path/to/SDKs/aforo-metering-sdks/node/aforo-metering-2.2.0.tgz
+npm i /path/to/SDKs/aforo-metering-sdks/node/aforo-metering-2.2.1.tgz
 ```
 
 ## Step 2 — Create the client once

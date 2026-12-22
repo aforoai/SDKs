@@ -5,6 +5,14 @@ released by git tag; their in-code `sdkVersion` constant is bumped here so
 events report the right version. Publishing is a DevOps step — merging to
 `main` does not release anything.
 
+## 2026-12-22 (Node: OpenAI chat streams with openai 7.80.0)
+
+`@aforoai/metering` 2.2.0 → 2.2.1. With openai 7.80.0, streamed Chat
+Completions were not metered until `shutdown()` (INPUT-only estimate, no
+OUTPUT) and the injected usage chunk reached the caller. Fixed; details in
+[`node/CHANGELOG.md`](node/CHANGELOG.md). Python is not affected (its wrapper
+does not use this entry point); nothing else changes.
+
 ## 2026-12-11 (LLM usage capture: Node and Python)
 
 `@aforoai/metering` 2.1.1 → 2.2.0, `aforo-metering` 2.1.1 → 2.2.0. New, and
