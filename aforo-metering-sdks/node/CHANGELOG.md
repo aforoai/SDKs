@@ -2,6 +2,11 @@
 
 All notable changes to this package are documented here. Format follows [Keep a Changelog](https://keepachangelog.com); versioning follows [SemVer](https://semver.org).
 
+## [2.2.1] - 2026-12-22
+
+### Fixed
+- **Streamed OpenAI Chat Completions are metered with openai 7.80.0.** openai 7.80.0 gives each streamed `chat.completions.create` its own `[Symbol.asyncIterator]` that reads the response body itself and never calls the stream's `iterator`, the only entry point 2.2.0 wrapped. With that version (which `^7.72.0` installs) no chunk was seen: no event when the stream ended or the caller stopped, only an INPUT-only estimate (`abandoned`) at `shutdown()` or garbage collection, so OUTPUT was never billed; and the usage chunk the wrapper asks for (`include_usage`) plus `usage: null` on every chunk reached the caller, whose `chunk.choices[0]` then fails on the last chunk. Both entry points are now wrapped and each read is metered once: the own `[Symbol.asyncIterator]` always, `iterator` only when it is not reached through it (`tee()` up to openai 7.79). Found in QA P5-07. Tested against openai 7.72.0, 7.79.0 and 7.80.0, @anthropic-ai/sdk 1.20.0 and 1.24.0, @google/genai 3.9.0 and 3.12.0. New `tests/llm/stream-shapes.test.ts` builds both openai stream shapes by hand, so it does not depend on the installed version.
+
 ## [2.2.0] - 2026-12-11
 
 ### Added

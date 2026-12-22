@@ -107,30 +107,48 @@ export function observeResult(result: any, onValue: (v: unknown) => void, onErro
 
 /**
  * Meter a provider stream in place: the caller keeps the SDK's own stream
- * object. Stainless streams keep their iterator factory in `iterator`, which
- * `for await`, tee() and toReadableStream() all use; other async iterables
- * (Gemini's async generator) get an own [Symbol.asyncIterator]. Returns false
- * when the value is not a stream this code knows.
+ * object. Every chunk is observed once, whichever way the stream is read.
+ *
+ * - Stainless streams keep their iterator factory in `iterator`; their
+ *   prototype [Symbol.asyncIterator], tee() and toReadableStream() call it.
+ * - openai's streamed chat.completions also get an own [Symbol.asyncIterator]
+ *   (normalizeChatCompletionStream). Up to openai 7.79 it calls `iterator`
+ *   while tee() calls `iterator` directly; from 7.80.0 it reads the SSE body
+ *   itself, never calling `iterator`, and tee() goes through it. So both are
+ *   wrapped: the own [Symbol.asyncIterator] always meters, and `iterator`
+ *   meters only when it is not reached through it.
+ * - Any other async iterable (Gemini's async generator) gets an own
+ *   [Symbol.asyncIterator].
+ *
+ * Returns false when the value is not a stream this code knows.
  */
 export function decorateStream(stream: any, call: MeteredCall, registry: { register(target: object, held: unknown): void } | null): boolean {
   if (stream === null || typeof stream !== 'object') return false;
-  if (typeof stream.iterator === 'function') {
+  const ownAsyncIterator = Object.prototype.hasOwnProperty.call(stream, Symbol.asyncIterator)
+    && typeof stream[Symbol.asyncIterator] === 'function';
+  const hasFactory = typeof stream.iterator === 'function';
+  if (!ownAsyncIterator && !hasFactory && typeof stream[Symbol.asyncIterator] !== 'function') return false;
+  // Set once the own [Symbol.asyncIterator] is read: a stream is read once, so
+  // `iterator` reached after that is the inner source of that same read.
+  let readThroughOwn = false;
+  if (hasFactory) {
     const factory = stream.iterator;
     stream.iterator = function (this: unknown, ...a: any[]) {
-      return call.wrapIterator(factory.apply(this, a));
+      const it = factory.apply(this, a);
+      return readThroughOwn ? it : call.wrapIterator(it);
     };
-  } else if (typeof stream[Symbol.asyncIterator] === 'function') {
+  }
+  if (ownAsyncIterator || !hasFactory) {
     const own = stream[Symbol.asyncIterator];
     Object.defineProperty(stream, Symbol.asyncIterator, {
       configurable: true,
       writable: true,
       enumerable: false,
       value: function () {
+        readThroughOwn = true;
         return call.wrapIterator(own.call(stream));
       },
     });
-  } else {
-    return false;
   }
   const signal = stream.controller?.signal;
   if (signal) call.signal = signal;

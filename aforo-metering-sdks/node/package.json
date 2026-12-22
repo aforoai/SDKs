@@ -1,6 +1,6 @@
 {
   "name": "@aforoai/metering",
-  "version": "2.2.0",
+  "version": "2.2.1",
   "description": "Aforo usage metering SDK \u2014 track API usage events with batching, retry, framework middleware, and LLM token usage from OpenAI, Anthropic and Gemini clients",
   "main": "dist/cjs/index.js",
   "module": "dist/esm/index.js",
